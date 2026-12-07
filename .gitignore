@@ -1,0 +1,41 @@
+# === PRIVATE USER BIOMETRIC & CREDENTIAL DATA (NEVER COMMIT!) ===
+facelock_config.json
+vault/
+intruder_logs/
+logs/
+*.jpg
+*.jpeg
+
+# === PYTHON ENVIRONMENTS & CACHES ===
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# === LARGE AI MODELS (AUTO-DOWNLOADED ON FIRST RUN) ===
+models/*.onnx
+models/*.task
+models/*.tmp
+
+# === BUILD ARTIFACTS, INSTALLERS & BINARIES (UPLOADED VIA GITHUB RELEASES) ===
+build/
+dist/
+release/
+credential_provider/build/
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.log
+
+# === OS / IDE ===
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

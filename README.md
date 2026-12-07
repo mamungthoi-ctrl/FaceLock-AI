@@ -1,0 +1,83 @@
+# FaceLock AI — Mở khóa Khuôn mặt chuẩn Apple Face ID cho Windows 10/11
+
+> **Tác giả:** [mamungthoi-ctrl](https://github.com/mamungthoi-ctrl)  
+> **Phiên bản:** `v1.1.0` • **100% Offline** • **Windows 10/11 x64**
+
+Ứng dụng mở khóa máy tính Windows bằng khuôn mặt dùng webcam thường, kết hợp **OpenCV YuNet + SFace 128-D**, **MediaPipe 3D Anti-Spoof Liveness**, **Windows Credential Provider V2 (C++20 COM DLL)** cho màn hình khóa gốc **`Win + L` & bật nguồn máy**, giao diện **Apple Liquid Glass Dynamic Island 165 FPS** và **Chống nhìn trộm phía sau (Privacy Guard)**.
+
+---
+
+## Tải bộ cài nhanh (không cần cài Python hay Visual Studio)
+
+👉 Tải trực tiếp **`FaceLockAI_Setup_v1.1.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
+
+1. Chạy `FaceLockAI_Setup_v1.1.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
+2. Mở **FaceLock AI** → bấm **Đăng ký khuôn mặt** (5 góc) → **Đặt mã PIN dự phòng**.
+3. Vào tab **Màn hình khóa gốc (Win+L)** → bấm **Lưu mật khẩu Windows (DPAPI)** để dùng mở khóa ngay ở **`Win + L`** và khi bật nguồn máy.
+
+---
+
+## Tính năng nổi bật
+
+- **Mở khóa gốc Windows (`Win + L` & khởi động máy)**:
+  - Tích hợp chính thức qua **Windows Credential Provider V2 (`ICredentialProviderV2`)** biên dịch C++20 (`/MT`) + dịch vụ `NT AUTHORITY\SYSTEM` qua Named Pipe bảo mật DACL.
+  - Mật khẩu Windows được mã hóa phần cứng **DPAPI (`CRYPTPROTECT_LOCAL_MACHINE`) + entropy gắn với SID tài khoản**, luôn giữ nguyên ô Password gốc của Windows làm dự phòng.
+  - Mở khóa `Win + L` xong **không quét lại lần 2** — chỉ lướt nhẹ viên thuốc **`Face ID • Đã mở khóa`** rồi tự biến mất.
+- **Bảo mật sinh trắc 128-D + Chống giả mạo đa tầng (~1 giây)**:
+  - Đồng thuận đa góc **SFace 128-D** (ngưỡng chặt `0.46` + Top-3 consensus).
+  - **Liveness 3D**: đo độ nhô mũi 3D (`depth_3d`), nháy mắt thích nghi tự nhiên hoặc xoay/gật nhẹ đầu, thử thách ngẫu nhiên chống phát lại video, chặn phản xạ màn hình bóng, chặn 2 khuôn mặt đứng cùng lúc và chặn khung hình tĩnh đóng băng.
+  - Tự đẩy sang khóa gốc Windows (`Win + L`) nếu sai mã PIN 3 lần hoặc phát hiện kẻ lạ.
+- **Camera TẮT 100% khi làm việc bình thường**:
+  - Đèn webcam tắt hoàn toàn, không tốn CPU/pin, không xung đột Zoom/OBS. Chỉ tự mở trong đúng nhịp quét mở khóa rồi tắt ngay lập tức.
+- **Apple Liquid Glass Dynamic Island (165 FPS)**:
+  - Khúc xạ nền cục bộ bên trong khối bo góc liên tục (*continuous squircle*), viền ánh sáng khúc xạ trắng bạc, bóng đổ 2 tầng siêu mịn, vật lý lò xo Apple Gen-3 chạy `PreciseTimer` **165 FPS** — **không làm tối màn hình**, tự ẩn gọn vào mép trên sau vài giây.
+- **Chống nhìn trộm phía sau (Privacy Guard — `Ctrl + Alt + P`)**:
+  - Bật/tắt 1 chạm khi ngồi quán cà phê hoặc văn phòng; quét nhẹ ~4.5 FPS, lọc người đi lướt ngang qua (`< 0.65s`).
+  - Phát hiện người đứng sau lưng (**Bên trái / Bên phải / Phía sau**) hoặc người lạ ngồi trước màn hình → cảnh báo gọn trên Dynamic Island Liquid Glass + tự lưu ảnh vào Nhật ký (không làm mờ màn hình), tự ẩn khi người kia rời đi.
+
+---
+
+## Phím tắt nhanh
+
+| Phím tắt | Chức năng |
+| --- | --- |
+| **`Win + L`** | Khóa Windows gốc & mở khóa bằng khuôn mặt |
+| **`Ctrl + Alt + L`** | Gọi Dynamic Island quét ẩn Face ID (165 FPS) |
+| **`Ctrl + Alt + P`** | Bật / Tắt nhanh chế độ **Chống nhìn trộm phía sau** |
+| **Chạm chuột mép trên giữa màn hình** | Gọi nhanh menu Dynamic Island |
+
+---
+
+## Chạy từ mã nguồn & Tự đóng gói
+
+### 1. Chạy bản phát triển (Python 3.11 / 3.12)
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python.exe -m face_lock.main
+```
+*(Mô hình AI sẽ tự động tải về thư mục `models/` trong lần chạy đầu tiên.)*
+
+### 2. Chạy bộ kiểm thử tự động
+```powershell
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python.exe -m pytest tests -v
+```
+
+### 3. Biên dịch DLL `Win+L` & Đóng gói `Setup.exe`
+- Biên dịch C++ Credential Provider V2 (cần Visual Studio 2022 C++ Build Tools):
+  ```powershell
+  .\credential_provider\scripts\build_and_verify.ps1
+  ```
+- Đóng gói bộ cài độc lập `release\FaceLockAI_Setup_v1.1.exe` (cần PyInstaller + Inno Setup 6):
+  ```powershell
+  .\installer\build_setup.ps1
+  ```
+
+---
+
+## Quyền riêng tư & Giấy phép
+
+- **100% xử lý cục bộ trên máy tính của bạn** — không gửi bất kỳ ảnh, vector khuôn mặt hay dữ liệu nào ra ngoài Internet.
+- Phát hành theo giấy phép **[MIT License](LICENSE)** — © 2026 **[mamungthoi-ctrl](https://github.com/mamungthoi-ctrl)**.

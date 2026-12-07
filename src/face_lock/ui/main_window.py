@@ -1,0 +1,1473 @@
+"""Main Control Center dashboard for FaceLock AI with native Windows Power/Session hooks."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import os
+from pathlib import Path
+import time
+import winreg
+import winsound
+
+import cv2
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QSystemTrayIcon,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import __author__, __version__
+from ..auth_service import is_auth_service_reachable
+from ..config import FaceLockConfig, intruder_logs_dir, project_root, save_config
+from ..cred_vault import (
+    delete_vault_record,
+    get_current_windows_identity,
+    has_saved_vault,
+    save_windows_credential,
+    verify_windows_password,
+)
+from ..face_engine import FaceAnalysis
+from ..security import is_startup_enabled, lock_windows_workstation, set_startup_enabled
+from ..system_events import WindowsEventHook
+from ..worker import BiometricPacket, FaceLockWorker, WorkerMode
+from .dynamic_island import DynamicIslandWindow
+from .enroll_dialog import EnrollDialog
+from .lock_screen import LockScreenWindow
+
+
+class _NoScrollWheelFilter(QObject):
+    """Prevents mouse-wheel scrolling inside Settings from accidentally changing ComboBox/SpinBox values."""
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if event.type() == QEvent.Type.Wheel and not obj.hasFocus():
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
+
+
+def create_facelock_icon(camera_active: bool = False) -> QIcon:
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#064E3B") if not camera_active else QColor("#075985"))
+    p.drawRoundedRect(2, 2, 60, 60, 16, 16)
+    p.setPen(QPen(QColor("#34D399") if not camera_active else QColor("#38BDF8"), 4.0))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(14, 14, 36, 36, 10, 10)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#34D399") if not camera_active else QColor("#38BDF8"))
+    p.drawEllipse(24, 24, 16, 16)
+    p.end()
+    return QIcon(pm)
+
+
+class LiveFacePreview(QWidget):
+    """On-demand biometric test preview (stays OFF by default so camera LED stays off!)."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(520, 340)
+        self._img: QImage | None = None
+        self._analysis = FaceAnalysis()
+        self._message = (
+            "⚪ Camera đang TẮT (Chế độ ngủ Apple Face ID)\n\n"
+            "Đèn webcam tắt hoàn toàn khi bạn làm việc bình thường.\n"
+            "Camera chỉ tự bật đúng lúc mở khóa (hoặc khi bạn bấm 'Thử nhận diện Cam')."
+        )
+        self._error: str | None = None
+
+    def set_message(self, msg: str) -> None:
+        self._message = msg
+        self._error = None
+        self._img = None
+        self.update()
+
+    def set_error(self, err: str) -> None:
+        self._error = err
+        self.update()
+
+    def update_packet(self, pkt: BiometricPacket) -> None:
+        rgb = cv2.cvtColor(pkt.frame_bgr, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        self._img = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+        self._analysis = pkt.analysis
+        self._error = None
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        r = self.rect()
+        p.fillRect(r, QColor("#040812"))
+
+        if self._img is None:
+            p.setPen(QColor("#FCA5A5") if self._error else QColor("#94A3B8"))
+            p.setFont(QFont("Segoe UI", 12, QFont.Weight.DemiBold))
+            p.drawText(
+                QRectF(r).adjusted(32, 32, -32, -32),
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                self._error or self._message,
+            )
+            p.end()
+            return
+
+        iw, ih = self._img.width(), self._img.height()
+        scale = min(r.width() / max(1, iw), r.height() / max(1, ih))
+        dw, dh = iw * scale, ih * scale
+        ox, oy = (r.width() - dw) * 0.5, (r.height() - dh) * 0.5
+        p.drawImage(QRectF(ox, oy, dw, dh), self._img)
+
+        a = self._analysis
+        if a.face_found:
+            bx, by, bw, bh = a.bbox
+            fr = QRectF(ox + bx * scale, oy + by * scale, bw * scale, bh * scale)
+            if a.is_owner:
+                col = QColor("#10B981")
+                tag = f"✓ CHỦ NHÂN • {a.confidence_pct}% (sim {a.similarity:.2f})"
+            else:
+                col = QColor("#EF4444")
+                tag = f"⚠ NGƯỜI LẠ • {a.confidence_pct}% (sim {a.similarity:.2f})"
+
+            p.setPen(QPen(col, 2.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(fr, 10, 10)
+
+            p.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+            tw = p.fontMetrics().horizontalAdvance(tag) + 20
+            tag_rect = QRectF(fr.left(), max(oy + 8, fr.top() - 32), tw, 26)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(col.red(), col.green(), col.blue(), 220))
+            p.drawRoundedRect(tag_rect, 8, 8)
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag)
+
+            if a.liveness_ready:
+                live_txt = (
+                    f"3D Depth: {a.depth_3d:.3f}  •  Nháy mắt: {a.blink_score:.2f}  •  "
+                    f"Góc đầu: {a.yaw_deg:+.0f}°/{a.pitch_deg:+.0f}°"
+                )
+                lw = p.fontMetrics().horizontalAdvance(live_txt) + 22
+                lr = QRectF(ox + 12, oy + dh - 36, lw, 26)
+                p.setBrush(QColor(15, 23, 42, 200))
+                p.drawRoundedRect(lr, 8, 8)
+                p.setPen(QColor("#CBD5E1"))
+                p.setFont(QFont("Segoe UI", 9))
+                p.drawText(lr, Qt.AlignmentFlag.AlignCenter, live_txt)
+
+        if self._error:
+            err_rect = QRectF(16, r.height() - 68, r.width() - 32, 52)
+            p.setBrush(QColor(127, 29, 29, 220))
+            p.setPen(QPen(QColor("#EF4444"), 1.5))
+            p.drawRoundedRect(err_rect, 10, 10)
+            p.setPen(QColor("#FEE2E2"))
+            p.drawText(
+                err_rect.adjusted(10, 4, -10, -4),
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                self._error,
+            )
+
+        p.end()
+
+
+class MainWindow(QMainWindow):
+    """FaceLock AI Control Center, System Lifecycle Listener & Tray Daemon."""
+
+    def __init__(
+        self,
+        config: FaceLockConfig,
+        startup_mode: bool = False,
+        lock_immediately: bool = False,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self._startup_mode = startup_mode
+        self._force_quit = False
+        self._preview_on = False
+        self._last_system_wake_ts: float = 0.0
+        self._ignore_wake_until: float = 0.0
+
+        self._icon_idle = create_facelock_icon(camera_active=False)
+        self._icon_active = create_facelock_icon(camera_active=True)
+        self.setWindowTitle(f"FaceLock AI v{__version__} — by {__author__}")
+        self.setWindowIcon(self._icon_idle)
+        self.resize(1180, 760)
+        self.setMinimumSize(980, 640)
+
+        self._enroll_dialog: EnrollDialog | None = None
+        self._wheel_guard = _NoScrollWheelFilter(self)
+        self._win_hook = WindowsEventHook()
+
+        # Primary Apple Dynamic Island (non-fullscreen morphing notch at top-center!)
+        self._island = DynamicIslandWindow(self.config)
+        self._island.unlocked.connect(self._on_screen_unlocked)
+        self._island.wake_scan_requested.connect(self._on_lock_screen_wake_scan)
+        self._island.lock_requested.connect(self._on_lock_now)
+        self._island.privacy_guard_toggle_requested.connect(self._on_toggle_privacy_guard)
+        self._island.open_settings_requested.connect(self._restore_window)
+
+        # Optional legacy fullscreen lock screen (only used if user turns OFF Dynamic Island)
+        self._fullscreen_lock = LockScreenWindow(self.config)
+        self._fullscreen_lock.unlocked.connect(self._on_screen_unlocked)
+        self._fullscreen_lock.wake_scan_requested.connect(self._on_lock_screen_wake_scan)
+
+        self._worker = FaceLockWorker(self.config, parent=self)
+        self._worker.packet_ready.connect(self._on_packet_ready)
+        self._worker.unlock_verified.connect(self._on_face_unlock_verified)
+        self._worker.scan_timed_out.connect(self._on_scan_timed_out)
+        self._worker.idle_lock_triggered.connect(self._on_idle_lock_triggered)
+        self._worker.attention_kept_awake.connect(self._on_attention_kept_awake)
+        self._worker.camera_power_changed.connect(self._on_camera_power_changed)
+        self._worker.intruder_captured.connect(self._on_intruder_captured)
+        self._worker.peeker_detected.connect(self._on_peeker_detected)
+        self._worker.peeker_updated.connect(self._island.update_peeker_alert)
+        self._worker.peeker_cleared.connect(self._on_peeker_cleared)
+        self._worker.lock_hotkey_pressed.connect(self._on_lock_now)
+        self._worker.privacy_guard_hotkey_pressed.connect(self._on_toggle_privacy_guard)
+        self._worker.error_occurred.connect(self._on_worker_error)
+        self._worker.status_message.connect(self._on_worker_status)
+
+        self._build_ui()
+        # Guard every QComboBox & QSpinBox from accidental mouse-wheel changes while scrolling
+        for w in (*self.findChildren(QComboBox), *self.findChildren(QSpinBox)):
+            w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            w.installEventFilter(self._wheel_guard)
+        self._build_tray()
+        self._refresh_profile_status()
+        self._refresh_intruder_list()
+
+        # Register native Windows Power, Monitor-On & Session hooks on our HWND
+        self._win_hook.register(int(self.winId()))
+        if self._win_hook.is_registered:
+            self._append_log("✓ Đã kết nối sự kiện hệ thống Windows (Sleep/Wake, Bật màn hình, Phiên làm việc).")
+
+        # Start in PRIVACY_GUARD only if user explicitly left it enabled; otherwise SLEEP (Camera 100% OFF!)
+        self._worker.set_mode(self._default_idle_worker_mode())
+        self._worker.start()
+
+        # Flash the Dynamic Island briefly (3s) on open, then smoothly auto-vanish!
+        self._island.sync_idle_visibility(flash_briefly=not startup_mode)
+
+        should_lock_now = lock_immediately or (
+            startup_mode
+            and self.config.lock_on_boot
+            and (self.config.is_enrolled or self.config.has_pin)
+        )
+        if should_lock_now:
+            QTimer.singleShot(450, lambda: self._engage_lock(start_scan=True, source="Khởi động máy"))
+
+    @property
+    def _active_lock_ui(self):
+        return self._island if self.config.use_dynamic_island else self._fullscreen_lock
+
+    # ------------------------------------------------------------------
+    # Native Windows OS Event Interceptor (Sleep / Wake / Monitor On / Unlock)
+    # ------------------------------------------------------------------
+    def nativeEvent(self, eventType, message):  # noqa: N802
+        try:
+            self._win_hook.parse_native_event(
+                bytes(eventType),
+                int(message),
+                on_system_sleep=self._handle_os_sleep,
+                on_system_wake=self._handle_os_wake,
+                on_display_on=self._handle_os_display_on,
+                on_display_off=self._handle_os_display_off,
+                on_session_unlock=self._handle_os_session_unlock,
+            )
+        except Exception:
+            pass
+        return super().nativeEvent(eventType, message)
+
+    def _can_lock(self) -> bool:
+        return self.config.is_enrolled or self.config.has_pin
+
+    def _default_idle_worker_mode(self) -> WorkerMode:
+        return WorkerMode.PRIVACY_GUARD if self.config.privacy_guard_enabled else WorkerMode.SLEEP
+
+    def _handle_os_sleep(self) -> None:
+        self._append_log("🌙 Windows đang vào chế độ Sleep — đảm bảo Camera TẮT hoàn toàn.")
+        self._preview_on = False
+        self.btn_toggle_cam.setText("▶ Thử nhận diện Cam")
+        if self._active_lock_ui.is_locked:
+            self._active_lock_ui.enter_standby_ui()
+            self._worker.enter_lock_standby()
+        else:
+            self._worker.set_mode(WorkerMode.SLEEP)
+
+    def _handle_os_wake(self, _reason: str) -> None:
+        now = time.monotonic()
+        if now < self._ignore_wake_until or now - self._last_system_wake_ts < 3.0:
+            return
+        self._last_system_wake_ts = now
+        self._append_log("⚡ Máy tính vừa thức dậy từ Sleep/Hibernate.")
+        if self._active_lock_ui.is_locked:
+            self._active_lock_ui.enter_scanning_ui()
+            self._worker.trigger_faceid_scan()
+        elif self.config.lock_on_wake and self._can_lock():
+            QTimer.singleShot(
+                350, lambda: self._engage_lock(start_scan=True, source="Thức dậy từ Sleep")
+            )
+
+    def _handle_os_display_off(self) -> None:
+        if self._active_lock_ui.is_locked:
+            self._active_lock_ui.enter_standby_ui()
+            self._worker.enter_lock_standby()
+
+    def _handle_os_display_on(self) -> None:
+        now = time.monotonic()
+        if now < self._ignore_wake_until or now - self._last_system_wake_ts < 2.5:
+            return
+        self._last_system_wake_ts = now
+        self._append_log("💡 Màn hình vừa bật sáng lại.")
+        if self._active_lock_ui.is_locked:
+            self._active_lock_ui.enter_scanning_ui()
+            self._worker.trigger_faceid_scan()
+        elif self.config.lock_on_display_wake and self._can_lock():
+            QTimer.singleShot(
+                300, lambda: self._engage_lock(start_scan=True, source="Màn hình bật sáng")
+            )
+
+    def _handle_os_session_unlock(self) -> None:
+        now = time.monotonic()
+        # Suppress any trailing wake/display-on events for 8s right after Win+L unlock
+        self._ignore_wake_until = now + 8.0
+        self._last_system_wake_ts = now
+
+        if not self.config.lock_on_session_unlock:
+            if self._active_lock_ui.is_locked:
+                self._active_lock_ui.disengage("Đã mở khóa phiên Windows")
+            else:
+                self._island.flash_unlocked_banner("FaceID ✓  •  Đã mở khóa")
+            self._worker.set_mode(self._default_idle_worker_mode())
+            self._append_log("🔓 Đã mở khóa Windows — bỏ qua quét lặp.")
+            return
+
+        self._append_log("🔓 Phiên Windows vừa mở khóa — chạy lớp quét bổ sung.")
+        if self._active_lock_ui.is_locked:
+            self._active_lock_ui.enter_scanning_ui()
+            self._worker.trigger_faceid_scan()
+        elif self._can_lock():
+            QTimer.singleShot(
+                300, lambda: self._engage_lock(start_scan=True, source="Mở khóa phiên Windows")
+            )
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        main_lay = QVBoxLayout(root)
+        main_lay.setContentsMargins(0, 0, 0, 0)
+        main_lay.setSpacing(0)
+
+        main_lay.addWidget(self._build_header())
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setContentsMargins(14, 12, 14, 12)
+        splitter.setHandleWidth(8)
+
+        left = QWidget()
+        left_lay = QVBoxLayout(left)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setSpacing(10)
+
+        self.preview = LiveFacePreview()
+        left_lay.addWidget(self.preview, 1)
+        left_lay.addWidget(self._build_status_card())
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_system_tab(), "⚡ FaceID & Hệ thống")
+        self.tabs.addTab(self._build_winlogon_tab(), "🪟 Màn hình khóa gốc (Win+L)")
+        self.tabs.addTab(self._build_security_tab(), "🛡 Bảo mật 3D")
+        self.tabs.addTab(self._build_intruder_tab(), "📸 Kẻ lạ & Nhật ký")
+
+        splitter.addWidget(left)
+        splitter.addWidget(self.tabs)
+        splitter.setSizes([640, 510])
+        main_lay.addWidget(splitter, 1)
+
+    def _build_header(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("HeaderBar")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(16, 10, 16, 10)
+        lay.setSpacing(10)
+
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        t = QLabel(f"FaceLock AI v{__version__}  •  by {__author__}")
+        t.setObjectName("TitleLabel")
+        s = QLabel("Camera TẮT hoàn toàn lúc thường • Khóa nhanh: Ctrl+Alt+L • Chống nhìn trộm: Ctrl+Alt+P")
+        s.setObjectName("MutedLabel")
+        col.addWidget(t)
+        col.addWidget(s)
+        lay.addLayout(col)
+        lay.addStretch(1)
+
+        self.btn_toggle_cam = QPushButton("▶ Thử nhận diện Cam")
+        self.btn_toggle_cam.setToolTip("Bật tạm webcam để kiểm tra độ khớp khuôn mặt (tắt đi để camera nghỉ)")
+        self.btn_toggle_cam.clicked.connect(self._on_toggle_preview)
+        lay.addWidget(self.btn_toggle_cam)
+
+        self.btn_enroll = QPushButton("👤 Đăng ký khuôn mặt")
+        self.btn_enroll.setObjectName("PrimaryBtn")
+        self.btn_enroll.clicked.connect(self._on_open_enroll)
+        lay.addWidget(self.btn_enroll)
+
+        self.btn_pin = QPushButton("🔑 Đặt mã PIN")
+        self.btn_pin.clicked.connect(self._on_set_pin)
+        lay.addWidget(self.btn_pin)
+
+        self.btn_lock = QPushButton("🏝 Quét FaceID (Ctrl+Alt+L)")
+        self.btn_lock.setObjectName("LockBtn")
+        self.btn_lock.setMinimumWidth(195)
+        self.btn_lock.clicked.connect(self._on_lock_now)
+        lay.addWidget(self.btn_lock)
+        return bar
+
+    def _build_status_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("Card")
+        lay = QHBoxLayout(card)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(18)
+
+        def _item(title: str) -> QLabel:
+            c = QVBoxLayout()
+            c.setSpacing(2)
+            tl = QLabel(title)
+            tl.setObjectName("MutedLabel")
+            vl = QLabel("—")
+            vl.setStyleSheet("font-weight: 700; font-size: 13px;")
+            c.addWidget(tl)
+            c.addWidget(vl)
+            lay.addLayout(c)
+            return vl
+
+        self.lbl_cam_hw = _item("Trạng thái Camera thực")
+        self.lbl_cam_hw.setText("⚪ ĐANG TẮT (Chế độ ngủ)")
+        self.lbl_cam_hw.setStyleSheet("font-weight: 700; color: #34D399;")
+
+        self.lbl_owner_badge = _item("Khuôn mặt chủ nhân")
+        self.lbl_pin_badge = _item("Mã PIN dự phòng")
+        self.lbl_sys_badge = _item("Kết nối Windows")
+        lay.addStretch(1)
+        return card
+
+    def _build_system_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(12, 12, 12, 16)
+        lay.setSpacing(12)
+
+        # Group 0: Dynamic Island Display Mode
+        g_di = QGroupBox("Dynamic Island • Apple Liquid Glass (165 FPS)")
+        v_di = QVBoxLayout(g_di)
+        v_di.setSpacing(8)
+
+        self.chk_dynamic_island = QCheckBox(
+            "Dùng Dynamic Island nổi chuẩn Apple Liquid Glass 165 FPS (KHÔNG làm tối màn hình)"
+        )
+        self.chk_dynamic_island.setChecked(self.config.use_dynamic_island)
+        self.chk_dynamic_island.toggled.connect(self._on_dynamic_island_toggled)
+        v_di.addWidget(self.chk_dynamic_island)
+
+        auto_row = QHBoxLayout()
+        self.chk_island_auto = QCheckBox("Tự động biến mất sau:")
+        self.chk_island_auto.setChecked(self.config.island_auto_hide)
+        self.chk_island_auto.toggled.connect(self._on_island_autohide_toggled)
+
+        self.spin_island_sec = QSpinBox()
+        self.spin_island_sec.setRange(2, 15)
+        self.spin_island_sec.setSuffix(" giây")
+        self.spin_island_sec.setValue(self.config.island_auto_hide_sec)
+        self.spin_island_sec.valueChanged.connect(self._on_island_sec_changed)
+
+        lbl_peek = QLabel("(chạm chuột mép trên giữa để gọi lại)")
+        lbl_peek.setObjectName("MutedLabel")
+        auto_row.addWidget(self.chk_island_auto)
+        auto_row.addWidget(self.spin_island_sec)
+        auto_row.addWidget(lbl_peek)
+        auto_row.addStretch(1)
+        v_di.addLayout(auto_row)
+
+        self.chk_escalate_win = QCheckBox(
+            "Bảo mật cao: tự đẩy sang khóa gốc Windows (Win+L) nếu sai PIN 3 lần hoặc có kẻ lạ"
+        )
+        self.chk_escalate_win.setChecked(self.config.escalate_to_windows_lock)
+        self.chk_escalate_win.toggled.connect(lambda v: self._set_cfg("escalate_to_windows_lock", v))
+        v_di.addWidget(self.chk_escalate_win)
+        lay.addWidget(g_di)
+
+        # Group 1: Windows Boot / Wake / Display Triggers (Apple Face ID triggers!)
+        g_trig = QGroupBox("🚀 Tự động bật FaceID theo sự kiện Windows")
+        v_trig = QVBoxLayout(g_trig)
+        v_trig.setSpacing(8)
+
+        self.chk_startup = QCheckBox("Tự khởi động ngầm cùng Windows khi bật máy (không hiện cửa sổ CMD)")
+        self.chk_startup.setChecked(is_startup_enabled())
+        self.chk_startup.toggled.connect(self._on_startup_toggled)
+        v_trig.addWidget(self.chk_startup)
+
+        self.chk_lock_boot = QCheckBox("Quét bổ sung ngay khi vừa vào desktop (nên TẮT nếu đã dùng Win+L FaceID)")
+        self.chk_lock_boot.setChecked(self.config.lock_on_boot)
+        self.chk_lock_boot.toggled.connect(lambda v: self._set_cfg("lock_on_boot", v))
+        v_trig.addWidget(self.chk_lock_boot)
+
+        self.chk_lock_wake = QCheckBox("Quét bổ sung khi thức dậy từ Sleep (nên TẮT để tránh quét 2 lần sau Win+L)")
+        self.chk_lock_wake.setChecked(self.config.lock_on_wake)
+        self.chk_lock_wake.toggled.connect(lambda v: self._set_cfg("lock_on_wake", v))
+        v_trig.addWidget(self.chk_lock_wake)
+
+        self.chk_lock_disp = QCheckBox("Quét bổ sung khi màn hình bật sáng lại (nên TẮT để tránh quét lặp)")
+        self.chk_lock_disp.setChecked(self.config.lock_on_display_wake)
+        self.chk_lock_disp.toggled.connect(lambda v: self._set_cfg("lock_on_display_wake", v))
+        v_trig.addWidget(self.chk_lock_disp)
+
+        self.chk_lock_sess = QCheckBox("Quét bổ sung ngay sau khi mở khóa Win+L (nên TẮT — mặc định chỉ báo ✓ rồi ẩn)")
+        self.chk_lock_sess.setChecked(self.config.lock_on_session_unlock)
+        self.chk_lock_sess.toggled.connect(lambda v: self._set_cfg("lock_on_session_unlock", v))
+        v_trig.addWidget(self.chk_lock_sess)
+
+        lay.addWidget(g_trig)
+
+        # Group 2: On-Demand Camera Auto-Off & Idle Attention-Aware Lock
+        g_cam = QGroupBox("📷 Điều phối Camera thông minh (Giống Apple Face ID)")
+        f_cam = QFormLayout(g_cam)
+        f_cam.setSpacing(9)
+
+        self.spin_scan_timeout = QSpinBox()
+        self.spin_scan_timeout.setRange(5, 30)
+        self.spin_scan_timeout.setSuffix(" giây")
+        self.spin_scan_timeout.setValue(self.config.scan_timeout_sec)
+        self.spin_scan_timeout.valueChanged.connect(lambda v: self._set_cfg("scan_timeout_sec", v))
+        f_cam.addRow("Tự tắt Cam trên màn khóa sau:", self.spin_scan_timeout)
+
+        self.chk_idle_lock = QCheckBox("Tự khóa khi rảnh chuột & phím (theo dõi 0% camera)")
+        self.chk_idle_lock.setChecked(self.config.idle_lock_enabled)
+        self.chk_idle_lock.toggled.connect(lambda v: self._set_cfg("idle_lock_enabled", v))
+        f_cam.addRow(self.chk_idle_lock)
+
+        self.spin_idle_sec = QSpinBox()
+        self.spin_idle_sec.setRange(15, 1800)
+        self.spin_idle_sec.setSingleStep(15)
+        self.spin_idle_sec.setSuffix(" giây")
+        self.spin_idle_sec.setValue(self.config.idle_timeout_sec)
+        self.spin_idle_sec.valueChanged.connect(lambda v: self._set_cfg("idle_timeout_sec", v))
+        f_cam.addRow("Khóa sau khi rảnh:", self.spin_idle_sec)
+
+        self.chk_attention = QCheckBox(
+            "Apple Attention-Aware: Liếc camera 1.8s trước khi khóa (đang xem phim sẽ KHÔNG khóa!)"
+        )
+        self.chk_attention.setChecked(self.config.attention_check_enabled)
+        self.chk_attention.toggled.connect(lambda v: self._set_cfg("attention_check_enabled", v))
+        f_cam.addRow(self.chk_attention)
+
+        self.idle_action_combo = QComboBox()
+        self.idle_action_combo.addItem("Khóa bằng FaceLock AI (màn hình ngủ — chạm để quét FaceID)", "facelock")
+        self.idle_action_combo.addItem("Khóa màn hình Windows chuẩn (Win+L)", "windows_lock")
+        idx = self.idle_action_combo.findData(self.config.idle_lock_action)
+        if idx >= 0:
+            self.idle_action_combo.setCurrentIndex(idx)
+        self.idle_action_combo.currentIndexChanged.connect(self._on_idle_action_changed)
+        f_cam.addRow("Hành động khi rảnh:", self.idle_action_combo)
+
+        self.cam_combo = QComboBox()
+        for i in range(4):
+            self.cam_combo.addItem(f"Camera #{i}", i)
+        cidx = self.cam_combo.findData(self.config.camera_index)
+        if cidx >= 0:
+            self.cam_combo.setCurrentIndex(cidx)
+        self.cam_combo.currentIndexChanged.connect(self._on_camera_changed)
+        f_cam.addRow("Thiết bị camera:", self.cam_combo)
+
+        btn_hide_tray = QPushButton("🗕 Thu gọn chạy ngầm ở Khay hệ thống (Tắt hẳn Camera)")
+        btn_hide_tray.clicked.connect(self._hide_to_tray)
+        f_cam.addRow(btn_hide_tray)
+        lay.addWidget(g_cam)
+
+        note = QLabel(
+            "<b>💡 Cơ chế Apple Face ID Quét Ẩn (165 FPS):</b><br>"
+            "• Khi bạn mở khóa ở màn hình gốc <b>Win + L</b> xong, FaceLock <b>KHÔNG quét lại lần 2</b> — chỉ hiện nhẹ hiệu ứng <b>FaceID ✓</b> trong ~1.4 giây rồi tự biến mất hoàn toàn (Camera TẮT 100%).<br>"
+            "• Khi khóa thủ công (<b>Ctrl+Alt+L</b>) hoặc tự khóa khi rời máy, Dynamic Island nở thành khối vuông đen bo góc chuẩn Apple Face ID quét ẩn hoàn toàn (không hiện ảnh webcam thô).<br>"
+            "• Khi làm việc bình thường, Dynamic Island tự ẩn gọn trên mép trên (chạm chuột mép trên giữa màn hình để gọi lại)."
+        )
+        note.setWordWrap(True)
+        note.setTextFormat(Qt.TextFormat.RichText)
+        note.setStyleSheet(
+            "background-color: #0B1224; border: 1px solid #1E293B; border-radius: 10px; "
+            "padding: 10px; color: #94A3B8; font-size: 12px; line-height: 1.45;"
+        )
+        lay.addWidget(note)
+        lay.addStretch(1)
+        scroll.setWidget(inner)
+        return scroll
+
+    def _build_winlogon_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(12, 12, 12, 16)
+        lay.setSpacing(12)
+
+        g_st = QGroupBox("🪟 Trạng thái tích hợp Windows Credential Provider V2 (Win+L)")
+        form = QFormLayout(g_st)
+        form.setSpacing(9)
+
+        self.lbl_wl_user = QLabel("—")
+        self.lbl_wl_user.setStyleSheet("font-weight: 600;")
+        self.lbl_wl_vault = QLabel("—")
+        self.lbl_wl_dll = QLabel("—")
+        self.lbl_wl_reg = QLabel("—")
+        self.lbl_wl_pipe = QLabel("—")
+
+        form.addRow("Tài khoản Windows:", self.lbl_wl_user)
+        form.addRow("Kho mật khẩu DPAPI:", self.lbl_wl_vault)
+        form.addRow("File C++ DLL (x64):", self.lbl_wl_dll)
+        form.addRow("Đăng ký LogonUI:", self.lbl_wl_reg)
+        form.addRow("Dịch vụ Named Pipe:", self.lbl_wl_pipe)
+        lay.addWidget(g_st)
+
+        # Vault & Diagnostic Actions
+        g_act = QGroupBox("🔐 Thiết lập & Thao tác")
+        v_act = QVBoxLayout(g_act)
+        v_act.setSpacing(8)
+
+        row1 = QHBoxLayout()
+        btn_save_vault = QPushButton("🔐 Lưu mật khẩu Windows (Mã hóa DPAPI)")
+        btn_save_vault.setObjectName("PrimaryBtn")
+        btn_save_vault.clicked.connect(self._on_save_win_vault)
+
+        btn_del_vault = QPushButton("🗑 Xóa kho DPAPI")
+        btn_del_vault.setObjectName("DangerBtn")
+        btn_del_vault.clicked.connect(self._on_delete_win_vault)
+        row1.addWidget(btn_save_vault, 1)
+        row1.addWidget(btn_del_vault)
+        v_act.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        btn_refresh_wl = QPushButton("↻ Kiểm tra trạng thái Win+L & Pipe")
+        btn_refresh_wl.clicked.connect(self._refresh_winlogon_status)
+
+        btn_open_cp = QPushButton("📂 Mở thư mục C++ & Script cài đặt")
+        btn_open_cp.clicked.connect(self._on_open_cp_dir)
+        row2.addWidget(btn_refresh_wl)
+        row2.addWidget(btn_open_cp)
+        v_act.addLayout(row2)
+        lay.addWidget(g_act)
+
+        steps = QLabel(
+            "<b>📋 Hướng dẫn sử dụng mở khóa màn hình gốc Windows (<code>Win+L</code>):</b><br>"
+            "1. Nhấn <b>Đăng ký khuôn mặt</b> ở thanh trên (quét đủ 5 góc mặt) + đặt <b>Mã PIN dự phòng</b>.<br>"
+            "2. Nhấn <b>Lưu mật khẩu Windows (Mã hóa DPAPI)</b> ở trên — mật khẩu được mã hóa phần cứng gắn với SID tài khoản của riêng bạn.<br>"
+            "3. Nếu bạn cài từ bộ cài <b>FaceLockAI_Setup.exe</b> và đã tick mục <i>Tích hợp Win+L</i>, cả DLL và dịch vụ nền SYSTEM đã sẵn sàng tự động!<br>"
+            "4. Nhấn <b>Win + L</b> → chọn <i>Sign-in options</i> → chọn <b>FaceLock AI</b> để mở khóa. Ô Password gốc của Windows luôn được giữ nguyên làm dự phòng an toàn."
+        )
+        steps.setWordWrap(True)
+        steps.setTextFormat(Qt.TextFormat.RichText)
+        steps.setStyleSheet(
+            "background-color: #0B1224; border: 1px solid #1E293B; border-radius: 10px; "
+            "padding: 10px; color: #CBD5E1; font-size: 12px; line-height: 1.5;"
+        )
+        lay.addWidget(steps)
+        lay.addStretch(1)
+
+        self._refresh_winlogon_status()
+        scroll.setWidget(inner)
+        return scroll
+
+    def _build_security_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(12, 12, 12, 16)
+        lay.setSpacing(12)
+
+        g_bio = QGroupBox("🛡 Nhận diện 128-D & Chống giả mạo ảnh (Liveness 3D)")
+        f_bio = QFormLayout(g_bio)
+        f_bio.setSpacing(10)
+
+        self.liveness_combo = QComboBox()
+        self.liveness_combo.addItem(
+            "Bảo mật tối đa: Thử thách ngẫu nhiên (Nháy mắt / Xoay trái / Phải — chống cả video!)",
+            "random_challenge",
+        )
+        self.liveness_combo.addItem("Cân bằng: Khuôn mặt + Nháy mắt hoặc xoay nhẹ đầu", "blink_or_turn")
+        self.liveness_combo.addItem("Nghiêm ngặt: Bắt buộc nháy mắt để mở khóa", "blink")
+        self.liveness_combo.addItem("Nhanh nhất: Khuôn mặt + Chiều sâu 3D", "quick")
+        lidx = self.liveness_combo.findData(self.config.liveness_mode)
+        if lidx >= 0:
+            self.liveness_combo.setCurrentIndex(lidx)
+        self.liveness_combo.currentIndexChanged.connect(self._on_liveness_changed)
+        f_bio.addRow("Chế độ chống ảnh/video giả:", self.liveness_combo)
+
+        th_row = QHBoxLayout()
+        self.sl_thresh = QSlider(Qt.Orientation.Horizontal)
+        self.sl_thresh.setRange(35, 56)
+        self.sl_thresh.setValue(int(round(self.config.match_threshold * 100)))
+        self.lbl_thresh = QLabel(f"{self.config.match_threshold:.2f}")
+        self.lbl_thresh.setStyleSheet("color: #34D399; font-weight: 700; min-width: 38px;")
+        self.sl_thresh.valueChanged.connect(self._on_thresh_changed)
+        th_row.addWidget(self.sl_thresh, 1)
+        th_row.addWidget(self.lbl_thresh)
+        f_bio.addRow("Ngưỡng khớp mặt (cao = chặt hơn):", th_row)
+
+        self.chk_intruder = QCheckBox("Chụp ảnh người lạ nếu đứng trước màn hình khóa > 2 giây")
+        self.chk_intruder.setChecked(self.config.capture_intruders)
+        self.chk_intruder.toggled.connect(lambda v: self._set_cfg("capture_intruders", v))
+        f_bio.addRow(self.chk_intruder)
+
+        btn_clear = QPushButton("🗑 Xóa dữ liệu khuôn mặt đã đăng ký")
+        btn_clear.setObjectName("DangerBtn")
+        btn_clear.clicked.connect(self._on_clear_owner)
+        f_bio.addRow(btn_clear)
+        lay.addWidget(g_bio)
+
+        # Group 2: Anti-Shoulder-Surfing (Chống nhìn trộm phía sau)
+        g_pg = QGroupBox("👁 Chống nhìn trộm phía sau (Privacy Guard • Ctrl+Alt+P)")
+        f_pg = QFormLayout(g_pg)
+        f_pg.setSpacing(9)
+
+        self.chk_privacy_guard = QCheckBox(
+            "Bật chế độ Chống nhìn trộm phía sau (quét nhẹ ~4 FPS, phát hiện người đứng sau/người lạ)"
+        )
+        self.chk_privacy_guard.setChecked(self.config.privacy_guard_enabled)
+        self.chk_privacy_guard.toggled.connect(self._on_privacy_guard_toggled)
+        f_pg.addRow(self.chk_privacy_guard)
+
+        self.pg_action_combo = QComboBox()
+        self.pg_action_combo.addItem(
+            "Cảnh báo gọn trên Dynamic Island Liquid Glass + lưu ảnh (KHÔNG che màn hình)",
+            "island_alert",
+        )
+        self.pg_action_combo.addItem(
+            "Cảnh báo + lưu ảnh + tự khóa màn hình gốc Windows (Win+L)",
+            "windows_lock",
+        )
+        pidx = self.pg_action_combo.findData(self.config.privacy_guard_action)
+        if pidx >= 0:
+            self.pg_action_combo.setCurrentIndex(pidx)
+        self.pg_action_combo.currentIndexChanged.connect(self._on_pg_action_changed)
+        f_pg.addRow("Phản ứng khi phát hiện:", self.pg_action_combo)
+
+        self.chk_pg_capture = QCheckBox("Tự động chụp ảnh người nhìn trộm lưu vào tab Nhật ký")
+        self.chk_pg_capture.setChecked(self.config.privacy_guard_capture)
+        self.chk_pg_capture.toggled.connect(lambda v: self._set_cfg("privacy_guard_capture", v))
+        f_pg.addRow(self.chk_pg_capture)
+
+        self.chk_pg_sound = QCheckBox("Phát âm báo nhẹ khi phát hiện có người nhìn trộm")
+        self.chk_pg_sound.setChecked(self.config.privacy_guard_sound)
+        self.chk_pg_sound.toggled.connect(lambda v: self._set_cfg("privacy_guard_sound", v))
+        f_pg.addRow(self.chk_pg_sound)
+
+        self.spin_pg_delay = QSpinBox()
+        self.spin_pg_delay.setRange(300, 2000)
+        self.spin_pg_delay.setSingleStep(100)
+        self.spin_pg_delay.setSuffix(" ms")
+        self.spin_pg_delay.setValue(self.config.privacy_guard_delay_ms)
+        self.spin_pg_delay.valueChanged.connect(self._on_pg_delay_changed)
+        f_pg.addRow("Lọc người đi lướt ngang qua:", self.spin_pg_delay)
+
+        lay.addWidget(g_pg)
+
+        lay.addStretch(1)
+        scroll.setWidget(inner)
+        return scroll
+
+    def _build_intruder_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        top_btns = QHBoxLayout()
+        btn_refresh = QPushButton("↻ Làm mới")
+        btn_refresh.clicked.connect(self._refresh_intruder_list)
+        btn_open_dir = QPushButton("📂 Mở thư mục ảnh")
+        btn_open_dir.clicked.connect(self._on_open_intruder_dir)
+        btn_clear_logs = QPushButton("Xóa ảnh cũ")
+        btn_clear_logs.clicked.connect(self._on_clear_intruders)
+        top_btns.addWidget(btn_refresh)
+        top_btns.addWidget(btn_open_dir)
+        top_btns.addWidget(btn_clear_logs)
+        top_btns.addStretch(1)
+        lay.addLayout(top_btns)
+
+        self.intruder_list = QListWidget()
+        self.intruder_list.setMaximumHeight(150)
+        self.intruder_list.currentItemChanged.connect(self._on_intruder_selected)
+        lay.addWidget(self.intruder_list)
+
+        self.intruder_preview = QLabel("Chọn một ảnh trong danh sách để xem trước")
+        self.intruder_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.intruder_preview.setMinimumHeight(170)
+        self.intruder_preview.setStyleSheet(
+            "background-color: #040812; border: 1px solid #1E293B; border-radius: 10px; color: #64748B;"
+        )
+        lay.addWidget(self.intruder_preview)
+
+        lbl_log = QLabel("Nhật ký hệ thống & FaceID:")
+        lbl_log.setStyleSheet("font-weight: 600;")
+        lay.addWidget(lbl_log)
+
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumBlockCount(180)
+        self.log_box.setStyleSheet(
+            "background-color: #060B16; border: 1px solid #1E293B; border-radius: 8px; "
+            "font-family: Consolas, monospace; font-size: 12px; color: #CBD5E1;"
+        )
+        lay.addWidget(self.log_box, 1)
+        return w
+
+    def _build_tray(self) -> None:
+        self._tray = QSystemTrayIcon(self._icon_idle, self)
+        self._tray.setToolTip("FaceLock AI — Camera ĐANG TẮT (Sẵn sàng FaceID)")
+        menu = QMenu()
+
+        act_show = QAction("Mở bảng điều khiển FaceLock", self)
+        act_show.triggered.connect(self._restore_window)
+        menu.addAction(act_show)
+
+        act_island = QAction("🏝 Hiện / Ẩn Dynamic Island", self)
+        act_island.triggered.connect(self._toggle_island_visibility)
+        menu.addAction(act_island)
+
+        act_lock = QAction("🔒 Quét FaceID ngay (Ctrl+Alt+L)", self)
+        act_lock.triggered.connect(self._on_lock_now)
+        menu.addAction(act_lock)
+
+        self._act_tray_guard = QAction("👁 Bật Chống nhìn trộm (Ctrl+Alt+P)", self)
+        self._act_tray_guard.triggered.connect(self._on_toggle_privacy_guard)
+        menu.addAction(self._act_tray_guard)
+        self._sync_privacy_guard_ui()
+
+        act_lock_sleep = QAction("🌙 Khóa ở chế độ Ngủ (Tắt hẳn Camera)", self)
+        act_lock_sleep.triggered.connect(
+            lambda: self._engage_lock(start_scan=False, source="Khóa chế độ ngủ")
+        )
+        menu.addAction(act_lock_sleep)
+
+        menu.addSeparator()
+        act_quit = QAction("Thoát hoàn toàn FaceLock AI", self)
+        act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_quit)
+
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(self._on_tray_activated)
+        self._tray.show()
+
+    # ------------------------------------------------------------------
+    # State Helpers & Actions
+    # ------------------------------------------------------------------
+    def _save(self) -> None:
+        try:
+            save_config(self.config)
+        except Exception:
+            pass
+
+    def _set_cfg(self, attr: str, value) -> None:
+        setattr(self.config, attr, value)
+        self._save()
+        self._refresh_profile_status()
+
+    def _append_log(self, msg: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.log_box.appendPlainText(f"[{ts}] {msg}")
+
+    def _refresh_profile_status(self) -> None:
+        if self.config.is_enrolled:
+            self.lbl_owner_badge.setText(
+                f"✓ {self.config.owner_name} ({len(self.config.owner_embeddings)} góc)"
+            )
+            self.lbl_owner_badge.setStyleSheet("font-weight: 700; color: #34D399;")
+        else:
+            self.lbl_owner_badge.setText("Chưa đăng ký")
+            self.lbl_owner_badge.setStyleSheet("font-weight: 700; color: #FBBF24;")
+
+        if self.config.has_pin:
+            self.lbl_pin_badge.setText("✓ Đã đặt (PBKDF2)")
+            self.lbl_pin_badge.setStyleSheet("font-weight: 700; color: #34D399;")
+        else:
+            self.lbl_pin_badge.setText("Chưa đặt (Khuyên đặt!)")
+            self.lbl_pin_badge.setStyleSheet("font-weight: 700; color: #F59E0B;")
+
+        hooks = []
+        if is_startup_enabled():
+            hooks.append("Khởi động")
+        if self.config.lock_on_wake:
+            hooks.append("Sleep/Wake")
+        if self.config.idle_lock_enabled:
+            hooks.append(f"Rảnh {self.config.idle_timeout_sec}s")
+        if self.config.privacy_guard_enabled:
+            hooks.append("Chống nhìn trộm")
+        self.lbl_sys_badge.setText(" + ".join(hooks) if hooks else "Chỉ khóa thủ công")
+        self.lbl_sys_badge.setStyleSheet("font-weight: 700; color: #38BDF8;")
+
+    def _on_camera_power_changed(self, is_on: bool, desc: str) -> None:
+        self._island.set_camera_power(is_on)
+        if is_on and "chú ý" in desc.lower():
+            self._island.show_attention_peek(active=True)
+        if is_on:
+            self.lbl_cam_hw.setText(f"🔵 ĐANG BẬT ({desc})")
+            self.lbl_cam_hw.setStyleSheet("font-weight: 700; color: #38BDF8;")
+            self._tray.setIcon(self._icon_active)
+            self._tray.setToolTip(f"FaceLock AI — Camera ĐANG BẬT: {desc}")
+        else:
+            self.lbl_cam_hw.setText(f"⚪ ĐANG TẮT ({desc})")
+            self.lbl_cam_hw.setStyleSheet("font-weight: 700; color: #34D399;")
+            self._tray.setIcon(self._icon_idle)
+            self._tray.setToolTip(f"FaceLock AI — Camera ĐANG TẮT ({desc})")
+
+    def _on_dynamic_island_toggled(self, checked: bool) -> None:
+        self.config.use_dynamic_island = checked
+        self._save()
+        self._island.sync_idle_visibility(flash_briefly=checked)
+
+    def _on_island_autohide_toggled(self, checked: bool) -> None:
+        self.config.island_auto_hide = checked
+        self.config.show_island_when_idle = not checked
+        self._save()
+        self._island.sync_idle_visibility(flash_briefly=True)
+
+    def _on_island_sec_changed(self, val: int) -> None:
+        self.config.island_auto_hide_sec = val
+        self._save()
+
+    def _toggle_island_visibility(self) -> None:
+        if self._island.isVisible() and not self._island.is_locked:
+            self._island._set_state(self._island.state.HIDDEN)
+        else:
+            self._island._set_state(self._island.state.MENU)
+            if self.config.island_auto_hide:
+                self._island._revert_timer.start(max(2500, int(self.config.island_auto_hide_sec) * 1000))
+
+    def _on_toggle_preview(self) -> None:
+        self._preview_on = not self._preview_on
+        if self._preview_on:
+            self.btn_toggle_cam.setText("⏸ Tắt xem thử Cam")
+            self.preview.set_message("Đang bật tạm camera để kiểm tra nhận diện...")
+            self._worker.set_mode(WorkerMode.PREVIEW)
+        else:
+            self.btn_toggle_cam.setText("▶ Thử nhận diện Cam")
+            self._worker.set_mode(self._default_idle_worker_mode())
+            self.preview.set_message(
+                "⚪ Camera đang TẮT (Chế độ ngủ Apple Face ID)\n\n"
+                "Đèn webcam tắt hoàn toàn — chỉ tự bật đúng lúc mở khóa."
+                if not self.config.privacy_guard_enabled
+                else "👁 Chế độ Chống nhìn trộm phía sau đang hoạt động (~4 FPS).\n\n"
+                "Nhấn Ctrl+Alt+P để tắt khi không cần."
+            )
+
+    def _on_open_enroll(self) -> None:
+        dlg = EnrollDialog(self.config.owner_name, parent=self)
+        self._enroll_dialog = dlg
+        self._worker.set_mode(WorkerMode.ENROLL)
+        accepted = dlg.exec() == EnrollDialog.DialogCode.Accepted
+        self._enroll_dialog = None
+
+        if accepted and dlg.captured_embeddings:
+            self.config.set_owner_embeddings(dlg.captured_embeddings, dlg.owner_name)
+            self._save()
+            self._refresh_profile_status()
+            self._append_log(
+                f"✓ Đã đăng ký khuôn mặt chủ nhân '{self.config.owner_name}' "
+                f"({len(dlg.captured_embeddings)} góc 128-D)."
+            )
+            if not self.config.has_pin:
+                QMessageBox.information(
+                    self,
+                    "Đăng ký thành công!",
+                    "Đã lưu 5 góc khuôn mặt chủ nhân thành công!\n\n"
+                    "Khuyên bạn nhấn '🔑 Đặt mã PIN' để có mã dự phòng khi phòng tối.",
+                )
+
+        # Immediately restore idle mode (SLEEP or PRIVACY_GUARD) after enrollment
+        self._worker.set_mode(WorkerMode.PREVIEW if self._preview_on else self._default_idle_worker_mode())
+
+    def _on_set_pin(self) -> None:
+        pin1, ok1 = QInputDialog.getText(
+            self,
+            "Đặt mã PIN dự phòng",
+            "Nhập mã PIN dự phòng (tối thiểu 4 ký tự):",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok1 or not pin1:
+            return
+        if len(pin1.strip()) < 4:
+            QMessageBox.warning(self, "PIN quá ngắn", "Mã PIN cần ít nhất 4 ký tự.")
+            return
+        pin2, ok2 = QInputDialog.getText(
+            self,
+            "Xác nhận mã PIN",
+            "Nhập lại mã PIN để xác nhận:",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok2 or pin1.strip() != pin2.strip():
+            QMessageBox.warning(self, "Không khớp", "Mã PIN nhập lại không trùng khớp.")
+            return
+        self.config.set_pin(pin1)
+        self._save()
+        self._refresh_profile_status()
+        self._append_log("✓ Đã lưu mã PIN dự phòng (mã hóa PBKDF2-SHA256).")
+
+    def _on_lock_now(self) -> None:
+        if not self._can_lock():
+            QMessageBox.warning(
+                self,
+                "Chưa thiết lập bảo mật",
+                "Bạn cần đăng ký khuôn mặt chủ nhân (hoặc đặt mã PIN dự phòng) trước khi khóa!",
+            )
+            return
+        if not self.config.has_pin:
+            ans = QMessageBox.question(
+                self,
+                "Chưa có mã PIN dự phòng",
+                "Bạn chưa đặt mã PIN dự phòng. Nên đặt thêm mã PIN phòng khi phòng quá tối.\n"
+                "Bạn có muốn đặt mã PIN ngay bây giờ không?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._on_set_pin()
+                if not self.config.has_pin:
+                    return
+        self._engage_lock(start_scan=True, source="Khóa thủ công")
+
+    def _engage_lock(self, start_scan: bool = True, source: str = "") -> None:
+        ui = self._active_lock_ui
+        if not self._can_lock() or ui.is_locked:
+            return
+        self._preview_on = False
+        self.btn_toggle_cam.setText("▶ Thử nhận diện Cam")
+        tag = f" ({source})" if source else ""
+        if start_scan:
+            self._append_log(f"🏝 Kích hoạt FaceID{tag} — nhịp quét {self.config.scan_timeout_sec}s.")
+            self._worker.trigger_faceid_scan()
+            ui.engage(start_scan=True)
+        else:
+            self._append_log(f"🌙 Chế độ Ngủ{tag} — Camera TẮT hoàn toàn.")
+            self._worker.enter_lock_standby()
+            ui.engage(start_scan=False)
+
+    def _on_lock_screen_wake_scan(self) -> None:
+        self._append_log("👁 Đánh thức cảm biến FaceID — đang quét mở khóa...")
+        self._worker.trigger_faceid_scan()
+
+    def _on_scan_timed_out(self) -> None:
+        if self._active_lock_ui.is_locked:
+            self._active_lock_ui.enter_standby_ui()
+            self._append_log("⚪ Hết nhịp quét FaceID — đã TẮT camera, chờ chạm chuột/phím.")
+
+    def _on_face_unlock_verified(self, reason: str) -> None:
+        self._active_lock_ui.celebrate_and_unlock(reason)
+
+    def _on_screen_unlocked(self, reason: str) -> None:
+        self._append_log(f"🔓 {reason or 'Đã mở khóa'}.")
+        self._preview_on = False
+        self.btn_toggle_cam.setText("▶ Thử nhận diện Cam")
+        self._worker.set_mode(self._default_idle_worker_mode())
+        self.preview.set_message(
+            "⚪ Camera đang TẮT (Chế độ ngủ Apple Face ID)\n\n"
+            "Đã xác thực thành công và tắt camera ngay lập tức."
+            if not self.config.privacy_guard_enabled
+            else "👁 Đã mở khóa • Tiếp tục canh Chống nhìn trộm phía sau."
+        )
+
+    def _on_attention_kept_awake(self) -> None:
+        self._island.show_attention_peek(active=False, kept_awake=True)
+        self._append_log("👀 Attention-Aware: Phát hiện bạn vẫn ngồi trước máy → giữ sáng & TẮT camera ngay.")
+
+    def _on_idle_lock_triggered(self, reason: str) -> None:
+        if self._active_lock_ui.is_locked:
+            return
+        self._append_log(f"🚶 Không có thao tác & không thấy chủ nhân ({reason}) → tự khóa máy!")
+        if self.config.idle_lock_action == "windows_lock":
+            lock_windows_workstation()
+        else:
+            self._engage_lock(start_scan=False, source="Tự khóa khi rời máy")
+
+    def _on_intruder_captured(self, path: str, pct: int) -> None:
+        self._island.show_stranger_alert(pct)
+        self._append_log(f"📸 Phát hiện người lạ ({pct}%) — đã lưu ảnh: {Path(path).name}")
+        self._refresh_intruder_list()
+
+    def _sync_privacy_guard_ui(self) -> None:
+        on = bool(self.config.privacy_guard_enabled)
+        if hasattr(self, "chk_privacy_guard"):
+            self.chk_privacy_guard.blockSignals(True)
+            self.chk_privacy_guard.setChecked(on)
+            self.chk_privacy_guard.blockSignals(False)
+        if hasattr(self, "_act_tray_guard"):
+            self._act_tray_guard.setText(
+                "👁 Tắt Chống nhìn trộm (Ctrl+Alt+P)" if on else "👁 Bật Chống nhìn trộm (Ctrl+Alt+P)"
+            )
+        self._island.set_privacy_guard_active(on, announce=False)
+
+    def _on_toggle_privacy_guard(self) -> None:
+        self._on_privacy_guard_toggled(not self.config.privacy_guard_enabled)
+
+    def _on_privacy_guard_toggled(self, enabled: bool) -> None:
+        self.config.privacy_guard_enabled = bool(enabled)
+        self._save()
+        self._sync_privacy_guard_ui()
+        self._refresh_profile_status()
+        if not self._active_lock_ui.is_locked and not self._preview_on:
+            self._worker.set_mode(self._default_idle_worker_mode())
+        if not enabled:
+            self._island.clear_peeker_alert()
+        self._island.set_privacy_guard_active(enabled, announce=True)
+        self._append_log(
+            "👁 Đã BẬT chế độ Chống nhìn trộm phía sau (~4 FPS, cảnh báo Liquid Glass)."
+            if enabled
+            else "⚪ Đã TẮT chế độ Chống nhìn trộm (Camera TẮT hoàn toàn)."
+        )
+
+    def _on_pg_action_changed(self, _idx: int) -> None:
+        val = self.pg_action_combo.currentData()
+        if isinstance(val, str):
+            self.config.privacy_guard_action = val
+            self._save()
+
+    def _on_pg_delay_changed(self, val: int) -> None:
+        self.config.privacy_guard_delay_ms = int(val)
+        self._worker.sync_privacy_guard_settings()
+        self._save()
+
+    def _on_peeker_detected(self, reason: str, snap_path: str, _num_faces: int) -> None:
+        self._island.show_peeker_alert(reason, saved_photo=bool(snap_path))
+        if self.config.privacy_guard_sound:
+            try:
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            except Exception:
+                pass
+        extra = f" — đã lưu {Path(snap_path).name}" if snap_path else ""
+        self._append_log(f"👁 CẢNH BÁO NHÌN TRỘM: {reason}{extra}")
+        if snap_path:
+            self._refresh_intruder_list()
+        if self.config.privacy_guard_action == "windows_lock":
+            QTimer.singleShot(350, lock_windows_workstation)
+
+    def _on_peeker_cleared(self) -> None:
+        self._island.clear_peeker_alert()
+        self._append_log("✓ Khu vực phía sau đã an toàn — ẩn cảnh báo.")
+
+    def _on_packet_ready(self, pkt: BiometricPacket) -> None:
+        if pkt.mode == WorkerMode.LOCKED_SCAN:
+            self._active_lock_ui.feed_packet(pkt)
+        elif pkt.mode == WorkerMode.ENROLL and self._enroll_dialog is not None:
+            self._enroll_dialog.feed_packet(pkt)
+        elif pkt.mode == WorkerMode.PREVIEW and self._preview_on:
+            self.preview.update_packet(pkt)
+
+    def _on_worker_error(self, msg: str) -> None:
+        self.preview.set_error(msg)
+        self._append_log(f"⚠ {msg}")
+
+    def _on_worker_status(self, msg: str) -> None:
+        if not self._preview_on:
+            self.preview.set_message(
+                f"{msg}\n\nNhấn '▶ Thử nhận diện Cam' nếu muốn kiểm tra trực tiếp."
+            )
+        self._append_log(msg)
+
+    # --- Settings Handlers ---
+    def _on_liveness_changed(self, _idx: int) -> None:
+        val = self.liveness_combo.currentData()
+        if isinstance(val, str):
+            self.config.liveness_mode = val
+            self._worker.sync_liveness_mode()
+            self._save()
+
+    def _on_thresh_changed(self, val: int) -> None:
+        fval = val / 100.0
+        self.config.match_threshold = fval
+        self.lbl_thresh.setText(f"{fval:.2f}")
+        self._save()
+
+    def _on_idle_action_changed(self, _idx: int) -> None:
+        val = self.idle_action_combo.currentData()
+        if isinstance(val, str):
+            self.config.idle_lock_action = val
+            self._save()
+
+    def _on_camera_changed(self, _idx: int) -> None:
+        val = self.cam_combo.currentData()
+        if isinstance(val, int) and val != self.config.camera_index:
+            self.config.camera_index = val
+            self._save()
+            self._worker.request_camera_restart()
+
+    def _on_clear_owner(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Xóa khuôn mặt",
+            "Bạn có chắc muốn xóa dữ liệu khuôn mặt chủ nhân đã đăng ký?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.config.clear_owner()
+            self._save()
+            self._refresh_profile_status()
+            self._append_log("Đã xóa dữ liệu khuôn mặt chủ nhân.")
+
+    def _on_startup_toggled(self, checked: bool) -> None:
+        ok = set_startup_enabled(checked, project_root())
+        if not ok:
+            QMessageBox.warning(
+                self, "Lỗi Registry", "Không thể cập nhật thiết lập khởi động cùng Windows."
+            )
+            self.chk_startup.blockSignals(True)
+            self.chk_startup.setChecked(is_startup_enabled())
+            self.chk_startup.blockSignals(False)
+        else:
+            self._refresh_profile_status()
+            self._append_log(
+                "✓ Đã bật tự khởi động ngầm cùng Windows."
+                if checked
+                else "Đã tắt tự khởi động cùng Windows."
+            )
+
+    def _refresh_winlogon_status(self) -> None:
+        dom, user, sid = get_current_windows_identity()
+        self.lbl_wl_user.setText(f"{dom}\\{user}  ({sid or 'Không rõ SID'})")
+
+        if sid and has_saved_vault(sid):
+            self.lbl_wl_vault.setText("✓ Đã mã hóa & lưu an toàn (DPAPI + SID)")
+            self.lbl_wl_vault.setStyleSheet("font-weight: 700; color: #34D399;")
+        else:
+            self.lbl_wl_vault.setText("⚠ Chưa lưu mật khẩu Windows")
+            self.lbl_wl_vault.setStyleSheet("font-weight: 700; color: #FBBF24;")
+
+        built_dll_dev = project_root() / "credential_provider" / "build" / "Release" / "FaceLockCredentialProvider.dll"
+        built_dll_pkg = project_root() / "credential_provider" / "FaceLockCredentialProvider.dll"
+        sys_dll = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "FaceLockCredentialProvider.dll"
+        if sys_dll.exists():
+            self.lbl_wl_dll.setText("✓ Đã cài trong System32")
+            self.lbl_wl_dll.setStyleSheet("font-weight: 700; color: #34D399;")
+        elif built_dll_dev.exists() or built_dll_pkg.exists():
+            self.lbl_wl_dll.setText("⚡ Đã sẵn sàng — chạy script cài đặt Win+L")
+            self.lbl_wl_dll.setStyleSheet("font-weight: 700; color: #38BDF8;")
+        else:
+            self.lbl_wl_dll.setText("Chưa có file DLL (cài lại Setup với mục Win+L)")
+            self.lbl_wl_dll.setStyleSheet("font-weight: 600; color: #94A3B8;")
+
+        reg_ok = False
+        try:
+            clsid = "{7A4D8F21-9B63-4C5E-A281-5F3C1E8D4209}"
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                rf"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{clsid}",
+            ):
+                reg_ok = True
+        except OSError:
+            reg_ok = False
+        if reg_ok:
+            self.lbl_wl_reg.setText("✓ Đã đăng ký vào LogonUI (Win+L)")
+            self.lbl_wl_reg.setStyleSheet("font-weight: 700; color: #34D399;")
+        else:
+            self.lbl_wl_reg.setText("Chưa đăng ký (chạy install_provider.ps1 với quyền Admin)")
+            self.lbl_wl_reg.setStyleSheet("font-weight: 600; color: #94A3B8;")
+
+        pipe_ok, info = is_auth_service_reachable()
+        if pipe_ok:
+            if info.get("acl_protected"):
+                self.lbl_wl_pipe.setText("✓ Đang chạy (Bảo mật quyền SYSTEM/Admin — Camera TẮT)")
+            else:
+                cam_txt = "ĐANG QUÉT" if info.get("camera_on") else "ĐANG TẮT"
+                self.lbl_wl_pipe.setText(f"✓ Đang kết nối (Camera: {cam_txt})")
+            self.lbl_wl_pipe.setStyleSheet("font-weight: 700; color: #34D399;")
+        else:
+            self.lbl_wl_pipe.setText("⚪ Dịch vụ nền chưa chạy")
+            self.lbl_wl_pipe.setStyleSheet("font-weight: 600; color: #94A3B8;")
+
+    def _on_save_win_vault(self) -> None:
+        dom, user, sid = get_current_windows_identity()
+        if not sid:
+            QMessageBox.warning(self, "Lỗi SID", "Không đọc được Windows SID của tài khoản hiện tại.")
+            return
+
+        pw, ok = QInputDialog.getText(
+            self,
+            "Lưu mật khẩu Windows cho Win+L (DPAPI)",
+            f"Nhập mật khẩu đăng nhập Windows của tài khoản '{dom}\\{user}':\n"
+            "(Mật khẩu sẽ được xác thực qua Windows LogonUserW và mã hóa DPAPI gắn với SID — không lưu dạng chữ thuần).",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            return
+
+        if not verify_windows_password(user, pw, dom):
+            ans = QMessageBox.warning(
+                self,
+                "Không xác thực được mật khẩu Windows",
+                "Windows báo mật khẩu vừa nhập không khớp với tài khoản cục bộ hiện tại "
+                "(hoặc tài khoản của bạn dùng Microsoft Account / chưa đặt mật khẩu).\n\n"
+                "Bạn vẫn muốn lưu mật khẩu này vào kho DPAPI không?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        try:
+            save_windows_credential(dom, user, pw, sid, machine_scope=True)
+            self._refresh_winlogon_status()
+            self._append_log(f"✓ Đã mã hóa & lưu kho DPAPI cho tài khoản {dom}\\{user}.")
+            QMessageBox.information(
+                self,
+                "Đã lưu thành công!",
+                "Mật khẩu Windows đã được mã hóa an toàn bằng Windows DPAPI (LocalMachine + SID).",
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Lỗi DPAPI", f"Không thể lưu kho mật khẩu: {exc}")
+
+    def _on_delete_win_vault(self) -> None:
+        _, user, sid = get_current_windows_identity()
+        if not sid or not has_saved_vault(sid):
+            QMessageBox.information(self, "Kho DPAPI trống", "Hiện chưa có mật khẩu Windows nào được lưu.")
+            return
+        ans = QMessageBox.question(
+            self,
+            "Xóa kho mật khẩu DPAPI",
+            f"Xóa mật khẩu Windows đã mã hóa cho tài khoản '{user}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            delete_vault_record(sid)
+            self._refresh_winlogon_status()
+            self._append_log("Đã xóa kho mật khẩu DPAPI của màn hình khóa Win+L.")
+
+    def _on_open_cp_dir(self) -> None:
+        cp_scripts = project_root() / "credential_provider" / "scripts"
+        if cp_scripts.exists():
+            os.startfile(str(cp_scripts))
+        elif (project_root() / "credential_provider").exists():
+            os.startfile(str(project_root() / "credential_provider"))
+
+    # --- Intruder Logs ---
+    def _refresh_intruder_list(self) -> None:
+        self.intruder_list.clear()
+        d = intruder_logs_dir()
+        files = sorted(
+            [*d.glob("intruder_*.jpg"), *d.glob("peeker_*.jpg")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:50]
+        for fp in files:
+            item = QListWidgetItem(fp.name)
+            item.setData(Qt.ItemDataRole.UserRole, str(fp))
+            self.intruder_list.addItem(item)
+
+    def _on_intruder_selected(self, current: QListWidgetItem | None, _prev) -> None:
+        if current is None:
+            return
+        fp = current.data(Qt.ItemDataRole.UserRole)
+        if isinstance(fp, str) and Path(fp).exists():
+            pm = QPixmap(fp)
+            if not pm.isNull():
+                self.intruder_preview.setPixmap(
+                    pm.scaled(
+                        self.intruder_preview.size(),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+
+    def _on_open_intruder_dir(self) -> None:
+        os.startfile(str(intruder_logs_dir()))
+
+    def _on_clear_intruders(self) -> None:
+        for pat in ("intruder_*.jpg", "peeker_*.jpg"):
+            for fp in intruder_logs_dir().glob(pat):
+                fp.unlink(missing_ok=True)
+        self._refresh_intruder_list()
+        self.intruder_preview.setPixmap(QPixmap())
+        self.intruder_preview.setText("Đã xóa toàn bộ ảnh nhật ký.")
+
+    # --- Tray & Window Lifecycle ---
+    def _hide_to_tray(self) -> None:
+        self._preview_on = False
+        self.btn_toggle_cam.setText("▶ Thử nhận diện Cam")
+        if not self._active_lock_ui.is_locked:
+            self._worker.set_mode(self._default_idle_worker_mode())
+        self.hide()
+        self._island.sync_idle_visibility(flash_briefly=True)
+        self._tray.showMessage(
+            "FaceLock AI đang chạy ngầm",
+            f"Dynamic Island sẽ tự biến mất sau {self.config.island_auto_hide_sec} giây. Chạm mép trên giữa màn hình hoặc nhấn Ctrl+Alt+L để gọi lại!",
+            QSystemTrayIcon.MessageIcon.Information,
+            3500,
+        )
+
+    def _restore_window(self) -> None:
+        self.showNormal()
+        self.activateWindow()
+        self.raise_()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._restore_window()
+
+    def _quit_app(self) -> None:
+        self._force_quit = True
+        self._fullscreen_lock._is_locked = False
+        self._fullscreen_lock.close()
+        self._island.close()
+        self.close()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if self.isMinimized() and not self._active_lock_ui.is_locked:
+            self._preview_on = False
+            self.btn_toggle_cam.setText("▶ Thử nhận diện Cam")
+            self._worker.set_mode(self._default_idle_worker_mode())
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if not self._force_quit and self._tray.isVisible():
+            self._hide_to_tray()
+            event.ignore()
+            return
+
+        self._save()
+        self._win_hook.unregister()
+        self._fullscreen_lock._is_locked = False
+        self._fullscreen_lock.close()
+        self._island.close()
+        self._worker.request_stop()
+        self._worker.wait(3000)
+        self._tray.hide()
+        event.accept()

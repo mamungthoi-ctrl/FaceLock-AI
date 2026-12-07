@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "face-lock"
+version = "1.1.0"
+description = "FaceLock AI — Mở khóa khuôn mặt 128-D + Liveness 3D + Windows Win+L + Apple Liquid Glass 165 FPS + Chống nhìn trộm"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [
+    { name = "mamungthoi-ctrl" },
+]
+requires-python = ">=3.11"
+dependencies = [
+    "mediapipe>=0.10.20",
+    "opencv-python>=4.10.0",
+    "numpy>=1.26.0",
+    "PySide6>=6.7.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/mamungthoi-ctrl/FaceLock-AI"
+Repository = "https://github.com/mamungthoi-ctrl/FaceLock-AI"
+Releases = "https://github.com/mamungthoi-ctrl/FaceLock-AI/releases"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

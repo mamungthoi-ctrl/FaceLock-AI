@@ -1,0 +1,4 @@
+LIBRARY "FaceLockCredentialProvider.dll"
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE

@@ -1,0 +1,145 @@
+"""Configuration & biometric owner profile persistence for FaceLock AI (Apple Face ID lifecycle)."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+import json
+from pathlib import Path
+from typing import Any
+
+from .paths import app_root, data_root
+from .security import hash_pin, verify_pin
+
+
+@dataclass
+class FaceLockConfig:
+    camera_index: int = 0
+    flip_horizontal: bool = True
+    # High-security SFace 128-D cosine threshold (OpenCV baseline = 0.363; 0.46 = hardened)
+    match_threshold: float = 0.46
+    # Liveness mode: "random_challenge" (anti-video + anti-photo), "blink", "blink_or_turn", "quick"
+    liveness_mode: str = "random_challenge"
+
+    # --- Apple Face ID On-Demand Camera Lifecycle ---
+    scan_timeout_sec: int = 10
+    preview_off_by_default: bool = True
+    # Apple Dynamic Island mode (stealth Apple Face ID squircle, auto-vanishes, 165 FPS!)
+    use_dynamic_island: bool = True
+    island_auto_hide: bool = True
+    island_auto_hide_sec: int = 3
+    show_island_when_idle: bool = False
+    # Stealth scan: hide ugly webcam selfie inside Island (show pure Apple Face ID glyph!)
+    stealth_scan_island: bool = True
+    # Pure floating Liquid Glass Island (NEVER darkens or covers the desktop!)
+    frosted_privacy_shield: bool = False
+    # Auto-escalate to native Windows Lock (Win+L) after 3 wrong PINs or sustained intruder attempt
+    escalate_to_windows_lock: bool = True
+
+    # --- Windows System Lifecycle Triggers ---
+    # Keep OFF by default when Win+L Credential Provider is installed so you NEVER scan twice!
+    lock_on_boot: bool = False
+    lock_on_wake: bool = False
+    lock_on_display_wake: bool = False
+    lock_on_session_unlock: bool = False
+
+    # --- Zero-Camera Idle Auto-Lock + Apple Attention-Aware 1.5s Glance ---
+    idle_lock_enabled: bool = True
+    idle_timeout_sec: int = 180  # 3 minutes with 0% camera usage!
+    # Before locking after idle, peek for 1.5s: if owner is watching a movie/reading, DON'T lock!
+    attention_check_enabled: bool = True
+    idle_lock_action: str = "facelock"  # "facelock" or "windows_lock"
+
+    # Legacy compatibility flags (kept for backwards compatibility)
+    auto_lock_enabled: bool = False
+    auto_lock_timeout_sec: int = 20
+    auto_lock_mode: str = "facelock"
+    lock_on_startup: bool = False
+
+    # Intruder capture (only during active FaceID scan bursts on lock screen)
+    capture_intruders: bool = True
+
+    # --- Anti-Shoulder-Surfing (Chống nhìn trộm phía sau — OFF by default!) ---
+    privacy_guard_enabled: bool = False
+    privacy_guard_action: str = "island_alert"  # "island_alert" (no blur!) or "windows_lock"
+    privacy_guard_capture: bool = True
+    privacy_guard_sound: bool = True
+    privacy_guard_delay_ms: int = 650
+
+    # Owner biometric profile
+    owner_name: str = "Chủ nhân"
+    owner_enrolled_at: str = ""
+    owner_embeddings: list[list[float]] = field(default_factory=list)
+
+    # Backup PIN (PBKDF2-HMAC-SHA256 hashed, never plaintext)
+    pin_salt: str = ""
+    pin_hash: str = ""
+
+    @property
+    def is_enrolled(self) -> bool:
+        return len(self.owner_embeddings) >= 1
+
+    @property
+    def has_pin(self) -> bool:
+        return bool(self.pin_salt and self.pin_hash)
+
+    def set_pin(self, pin: str) -> None:
+        self.pin_salt, self.pin_hash = hash_pin(pin)
+
+    def check_pin(self, pin: str) -> bool:
+        return verify_pin(pin, self.pin_salt, self.pin_hash)
+
+    def set_owner_embeddings(self, embeddings: list[list[float]], owner_name: str = "") -> None:
+        self.owner_embeddings = [[float(x) for x in emb] for emb in embeddings]
+        if owner_name.strip():
+            self.owner_name = owner_name.strip()
+        self.owner_enrolled_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def clear_owner(self) -> None:
+        self.owner_embeddings = []
+        self.owner_enrolled_at = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "FaceLockConfig":
+        valid = set(cls.__dataclass_fields__.keys())
+        filtered = {k: v for k, v in data.items() if k in valid}
+        return cls(**filtered)
+
+
+def project_root() -> Path:
+    return app_root()
+
+
+def default_config_path() -> Path:
+    return data_root() / "facelock_config.json"
+
+
+def intruder_logs_dir() -> Path:
+    d = data_root() / "intruder_logs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def load_config(path: Path | None = None) -> FaceLockConfig:
+    target = path or default_config_path()
+    if not target.exists():
+        return FaceLockConfig()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return FaceLockConfig.from_dict(data)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return FaceLockConfig()
+
+
+def save_config(config: FaceLockConfig, path: Path | None = None) -> None:
+    target = path or default_config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(config.to_dict(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
