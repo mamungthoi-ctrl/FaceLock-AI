@@ -641,7 +641,12 @@ class DynamicIslandWindow(QWidget):
         elif pkt.analysis.face_found and not pkt.analysis.is_owner:
             self._status_text = "Không khớp"
         elif pkt.analysis.face_found and pkt.analysis.is_owner:
-            self._status_text = f"Xác thực {pkt.analysis.confidence_pct}%"
+            if pkt.analysis.low_light_enhanced and pkt.analysis.brightness < 55.0:
+                self._status_text = f"Bù sáng • {pkt.analysis.confidence_pct}%"
+            elif pkt.analysis.blur_compensated and pkt.analysis.sharpness < 26.0:
+                self._status_text = f"Khử mờ • {pkt.analysis.confidence_pct}%"
+            else:
+                self._status_text = f"Xác thực {pkt.analysis.confidence_pct}%"
         else:
             self._status_text = "Face ID"
 

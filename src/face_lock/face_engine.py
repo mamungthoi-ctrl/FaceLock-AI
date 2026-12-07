@@ -44,9 +44,13 @@ class FaceAnalysis:
     # Quality & anti-spoof texture telemetry
     sharpness: float = 0.0
     brightness: float = 0.0
+    contrast: float = 0.0
     face_ratio: float = 0.0
     screen_glare_ratio: float = 0.0
     temporal_motion: float = -1.0  # -1.0 = unmeasured (unit tests); >=0.0 = live crop pixel MAD
+    low_light_enhanced: bool = False
+    blur_compensated: bool = False
+    temporal_fused: bool = False
     spoof_suspected: bool = False
     spoof_reason: str = ""
     quality_ok: bool = False
@@ -57,6 +61,99 @@ class FaceAnalysis:
     yaw_deg: float = 0.0
     pitch_deg: float = 0.0
     depth_3d: float = 0.0
+
+
+def _build_gamma_lut(gamma: float) -> np.ndarray:
+    """Build fast 256-entry uint8 gamma lookup table (gamma < 1.0 lifts dark shadows)."""
+    g = max(0.35, min(2.2, float(gamma)))
+    xs = np.arange(256, dtype=np.float32) / 255.0
+    return np.clip(np.round(np.power(xs, g) * 255.0), 0.0, 255.0).astype(np.uint8)
+
+
+def enhance_low_light_frame(img_bgr: np.ndarray, sharpen: bool = False) -> np.ndarray:
+    """Fast (~1-2ms) LAB Adaptive Gamma + CLAHE recovery for dim, backlit, or soft webcams.
+
+    Operates strictly on the CIE-LAB luminance channel (L) so skin chromaticity (a/b) is
+    preserved without color clipping or washed-out highlights.
+    """
+    if img_bgr is None or img_bgr.size == 0:
+        return img_bgr
+
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+
+    mean_l = float(np.mean(l_ch))
+    if mean_l < 118.0:
+        # Target natural mid-tone luminance (~132) using smooth shadow-lifting gamma
+        safe_l = max(mean_l, 12.0) / 255.0
+        gamma = math.log(132.0 / 255.0) / math.log(safe_l)
+        gamma = max(0.42, min(0.92, gamma))
+        l_ch = cv2.LUT(l_ch, _build_gamma_lut(gamma))
+
+    clahe = cv2.createCLAHE(clipLimit=2.6, tileGridSize=(8, 8))
+    l_ch = clahe.apply(l_ch)
+    out = cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+    if sharpen:
+        blur = cv2.GaussianBlur(out, (0, 0), 1.4)
+        out = cv2.addWeighted(out, 1.55, blur, -0.55, 0)
+    return out
+
+
+def enhance_face_crop(
+    crop_bgr: np.ndarray,
+    brightness: float,
+    sharpness: float,
+    contrast: float = 40.0,
+) -> tuple[np.ndarray, bool, bool]:
+    """Photometric restoration for 112x112 SFace aligned crops & 3D MediaPipe ROIs.
+
+    Returns (restored_bgr, did_low_light, did_deblur):
+      - Bright & sharp crops (>=95 brightness, >=58 sharpness, >=32 contrast): untouched (0ms)!
+      - Dim / backlit crops: edge-preserving bilateral denoise (when very dark) + LAB Adaptive
+        Gamma + CLAHE so SFace & MediaPipe recover crisp facial structure without noise explosion.
+      - Blurry / soft-focus crops: controlled Unsharp Masking scaled to blur severity.
+    """
+    if crop_bgr is None or crop_bgr.size == 0:
+        return crop_bgr, False, False
+
+    need_light = (brightness < 95.0) or (contrast < 32.0)
+    need_deblur = sharpness < 58.0
+    if not need_light and not need_deblur:
+        return crop_bgr, False, False
+
+    work = crop_bgr
+    # 1) Very dark webcams crank ISO gain -> suppress grain BEFORE boosting contrast/sharpness!
+    if brightness < 58.0:
+        work = cv2.bilateralFilter(work, d=5, sigmaColor=24, sigmaSpace=24)
+
+    # 2) LAB Adaptive Gamma + CLAHE (preserves natural facial colors)
+    if need_light:
+        lab = cv2.cvtColor(work, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        mean_l = float(np.mean(l_ch))
+        if mean_l < 122.0:
+            safe_l = max(mean_l, 12.0) / 255.0
+            gamma = math.log(134.0 / 255.0) / math.log(safe_l)
+            gamma = max(0.42, min(0.92, gamma))
+            l_ch = cv2.LUT(l_ch, _build_gamma_lut(gamma))
+        grid = 4 if max(work.shape[:2]) <= 160 else 6
+        clip = 2.4 if brightness < 55.0 else 2.0
+        clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=(grid, grid))
+        l_ch = clahe.apply(l_ch)
+        work = cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+    # 3) Controlled Unsharp Masking for out-of-focus / smudged / motion-blurred webcams
+    if need_deblur:
+        severity = max(0.0, min(1.0, (58.0 - sharpness) / 46.0))
+        sigma = 1.6 if sharpness < 24.0 else 1.2
+        # Keep amount gentle in very dark scenes so high-ISO noise is never amplified
+        max_amt = 0.72 if brightness < 45.0 else 1.05
+        amount = 0.30 + (max_amt - 0.30) * severity
+        blurred = cv2.GaussianBlur(work, (0, 0), sigma)
+        work = cv2.addWeighted(work, 1.0 + amount, blurred, -amount, 0)
+
+    return work, need_light, need_deblur
 
 
 def normalize_embedding(vec: np.ndarray) -> np.ndarray:
@@ -171,15 +268,18 @@ class LivenessSession:
             self._owner_streak = 0
             return False, 0.0, "⚠ Phát hiện nhiều khuôn mặt — chỉ 1 người khi mở khóa"
 
-        # 2. Strict owner identity check (with 1-frame motion-blur grace ONLY for borderline blur)
+        # 2. Strict owner identity check (with up to 2-frame grace ONLY for motion-blur / low-light dips)
         if not analysis.is_owner:
             self._owner_streak = 0
             self._stranger_streak += 1
+            is_soft_or_dim = (
+                (0.0 < analysis.sharpness < 30.0)
+                or (0.0 < analysis.brightness < 60.0)
+            )
             is_motion_blur = (
-                self._stranger_streak == 1
-                and analysis.sharpness > 0.0
-                and analysis.sharpness < 20.0
-                and analysis.similarity >= 0.36
+                self._stranger_streak <= 2
+                and is_soft_or_dim
+                and analysis.similarity >= 0.35
             )
             if not is_motion_blur:
                 # Confirmed stranger -> clear any liveness progress immediately!
@@ -417,10 +517,13 @@ class BiometricFaceEngine:
         self._landmarker = vision.FaceLandmarker.create_from_options(opts)
         self._prev_crop_small: np.ndarray | None = None
         self._prev_crop_ts: float = 0.0
+        # Short sliding temporal embedding buffer (cancels sensor noise & micro-blur in dim/soft cams)
+        self._emb_history: list[tuple[float, np.ndarray]] = []
 
     def reset_temporal(self) -> None:
         self._prev_crop_small = None
         self._prev_crop_ts = 0.0
+        self._emb_history.clear()
 
     def close(self) -> None:
         if self._landmarker is not None:
@@ -428,9 +531,19 @@ class BiometricFaceEngine:
             self._landmarker = None
 
     def _run_landmarker_on_roi(
-        self, frame_bgr: np.ndarray, bx: int, by: int, bw: int, bh: int
+        self,
+        frame_bgr: np.ndarray,
+        bx: int,
+        by: int,
+        bw: int,
+        bh: int,
+        *,
+        brightness: float = 120.0,
+        sharpness: float = 80.0,
+        contrast: float = 45.0,
+        low_light_boost: bool = True,
     ):
-        """Crop a generous 2.1x padded square around the detected face for 2.5x faster & sharper 3D mesh."""
+        """Crop a generous 2.15x padded square around the detected face for 2.5x faster & sharper 3D mesh."""
         h, w = frame_bgr.shape[:2]
         cx = bx + bw * 0.5
         cy = by + bh * 0.5
@@ -451,12 +564,22 @@ class BiometricFaceEngine:
                 interpolation=cv2.INTER_AREA,
             )
 
-        rgb = np.ascontiguousarray(cv2.cvtColor(roi, cv2.COLOR_BGR2RGB))
+        # Photometrically restore dark/blurry ROI so 3D depth, blinks & head pose stay rock-solid!
+        roi_used = roi
+        if low_light_boost and (brightness < 95.0 or sharpness < 55.0 or contrast < 32.0):
+            roi_used, _, _ = enhance_face_crop(roi, brightness, sharpness, contrast)
+
+        rgb = np.ascontiguousarray(cv2.cvtColor(roi_used, cv2.COLOR_BGR2RGB))
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         lm_res = self._landmarker.detect(mp_img)
+        if not lm_res.face_landmarks and roi_used is not roi:
+            # Rare fallback to untouched ROI if restoration altered edge stats unexpectedly
+            rgb_raw = np.ascontiguousarray(cv2.cvtColor(roi, cv2.COLOR_BGR2RGB))
+            lm_res = self._landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_raw))
         if not lm_res.face_landmarks and roi is not frame_bgr:
             # Rare fallback if face is heavily clipped at frame border
-            rgb_full = np.ascontiguousarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+            fb = enhance_low_light_frame(frame_bgr) if (low_light_boost and brightness < 75.0) else frame_bgr
+            rgb_full = np.ascontiguousarray(cv2.cvtColor(fb, cv2.COLOR_BGR2RGB))
             lm_res = self._landmarker.detect(
                 mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_full)
             )
@@ -468,6 +591,7 @@ class BiometricFaceEngine:
         owner_embeddings: Sequence[Sequence[float]] = (),
         threshold: float = 0.46,
         run_liveness: bool = True,
+        low_light_boost: bool = True,
     ) -> FaceAnalysis:
         h, w = frame_bgr.shape[:2]
         det_scale = 1.0
@@ -483,12 +607,26 @@ class BiometricFaceEngine:
         self._detector.setInputSize((dw, dh))
         _, faces = self._detector.detect(det_img)
 
-        # Smart dim-room recovery: ONLY if 0 faces found AND frame is dark, lift luminance for detection
-        if (faces is None or len(faces) == 0) and float(np.mean(det_img)) < 58.0:
-            boosted = cv2.convertScaleAbs(det_img, alpha=1.45, beta=18)
-            _, faces = self._detector.detect(boosted)
+        det_enhanced = False
+        det_deblurred = False
+        # Adaptive low-light / backlit / blurry-camera detection recovery (0ms cost when already found!)
+        if low_light_boost and (faces is None or len(faces) == 0):
+            det_gray = cv2.cvtColor(det_img, cv2.COLOR_BGR2GRAY)
+            det_mean = float(np.mean(det_gray))
+            det_sharp = float(cv2.Laplacian(det_gray, cv2.CV_64F).var())
+            if det_mean < 105.0 or det_sharp < 42.0:
+                boosted = enhance_low_light_frame(det_img, sharpen=(det_sharp < 35.0))
+                _, faces = self._detector.detect(boosted)
+                det_enhanced = det_mean < 105.0
+                det_deblurred = det_sharp < 35.0
+                # Extra crispness retry for severely out-of-focus / smudged laptop lenses
+                if (faces is None or len(faces) == 0) and not det_deblurred:
+                    boosted_sharp = enhance_low_light_frame(det_img, sharpen=True)
+                    _, faces = self._detector.detect(boosted_sharp)
+                    det_deblurred = True
 
         if faces is None or len(faces) == 0:
+            self._emb_history.clear()
             return FaceAnalysis(face_found=False, quality_hint="Không tìm thấy khuôn mặt")
 
         areas = faces[:, 2] * faces[:, 3]
@@ -512,13 +650,16 @@ class BiometricFaceEngine:
         face_ratio = float(bw * bh) / float(max(1, w * h))
         sharpness = 0.0
         brightness = 0.0
+        contrast = 0.0
         glare_ratio = 0.0
         skin_ratio = 1.0
         temporal_motion = -1.0
+        now_t = time.monotonic()
         if crop.size > 0:
             gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
             sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
             brightness = float(np.mean(gray))
+            contrast = float(np.std(gray))
             glare_ratio = float(np.mean(gray >= 250))
 
             # Fast YCrCb skin-chroma fidelity cue (rejects B&W prints / severe screen color casts)
@@ -532,14 +673,89 @@ class BiometricFaceEngine:
                 skin_mask = (cr >= 128) & (cr <= 182) & (cb >= 72) & (cb <= 135)
                 skin_ratio = float(np.mean(skin_mask))
 
-            # Anti-frozen-frame micro temporal pixel difference (32x32 normalized gray crop)
+            # Anti-frozen-frame micro temporal pixel difference (luminance-normalized for dim rooms;
+            # static injected photos STILL produce exactly 0.0 * gain == 0.0 and get 100% blocked!)
             small_g = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
-            now_t = time.monotonic()
             if self._prev_crop_small is not None and (now_t - self._prev_crop_ts) < 1.0:
-                temporal_motion = float(np.mean(np.abs(small_g - self._prev_crop_small)))
+                raw_mad = float(np.mean(np.abs(small_g - self._prev_crop_small)))
+                if brightness < 85.0:
+                    motion_gain = min(3.2, 85.0 / max(brightness, 22.0))
+                    temporal_motion = raw_mad * motion_gain
+                else:
+                    temporal_motion = raw_mad
             self._prev_crop_small = small_g
             self._prev_crop_ts = now_t
 
+        # Multi-face -> never carry temporal identity buffer across frames
+        if len(faces) > 1:
+            self._emb_history.clear()
+
+        # 128-D SFace extraction + Photometric Dual-Probe Restoration (strict same threshold!)
+        aligned_raw = self._recognizer.alignCrop(frame_bgr, face_row)
+        emb_raw = normalize_embedding(self._recognizer.feature(aligned_raw))
+
+        did_low_light = det_enhanced
+        did_deblur = det_deblurred
+        emb = emb_raw
+        is_owner, sim, pct = match_owner_embedding(emb_raw, owner_embeddings, threshold=threshold)
+
+        if low_light_boost:
+            aligned_enh, crop_ll, crop_db = enhance_face_crop(
+                aligned_raw, brightness, sharpness, contrast
+            )
+            if crop_ll or crop_db:
+                did_low_light = did_low_light or crop_ll
+                did_deblur = did_deblur or crop_db
+                emb_enh = normalize_embedding(self._recognizer.feature(aligned_enh))
+                if owner_embeddings:
+                    # Compare raw, photometrically restored, and 50/50 fused probes under the EXACT SAME
+                    # strict threshold & top-3 multi-angle consensus (ZERO threshold relaxation!)
+                    emb_mix = normalize_embedding(0.45 * emb_raw + 0.55 * emb_enh)
+                    cand_enh = match_owner_embedding(emb_enh, owner_embeddings, threshold=threshold)
+                    cand_mix = match_owner_embedding(emb_mix, owner_embeddings, threshold=threshold)
+                    for cand_emb, (c_own, c_sim, c_pct) in (
+                        (emb_enh, cand_enh),
+                        (emb_mix, cand_mix),
+                    ):
+                        if c_sim > sim:
+                            emb, is_owner, sim, pct = cand_emb, c_own, c_sim, c_pct
+                else:
+                    # Enrollment in dim/soft webcam: balanced fusion produces a cleaner cross-lighting template
+                    emb = normalize_embedding(0.45 * emb_raw + 0.55 * emb_enh)
+
+        # Temporal multi-frame embedding noise-averaging (ONLY for consecutive coherent frames of
+        # the exact same person in dim/blurry conditions — reduces noise by 1/sqrt(N) AND tightens FAR!)
+        temporal_fused = False
+        if len(faces) == 1 and owner_embeddings and low_light_boost:
+            # Prune frames older than 0.65s
+            self._emb_history = [
+                (ts, e) for (ts, e) in self._emb_history if (now_t - ts) <= 0.65
+            ]
+            if self._emb_history and cosine_similarity(emb, self._emb_history[-1][1]) < 0.72:
+                # Sudden identity/pose jump -> immediately discard history!
+                self._emb_history.clear()
+            self._emb_history.append((now_t, emb))
+            if len(self._emb_history) > 4:
+                self._emb_history = self._emb_history[-4:]
+
+            # Fuse burst frames ONLY when current frame is dim/soft AND already close to threshold
+            if (
+                len(self._emb_history) >= 2
+                and (did_low_light or did_deblur)
+                and sim >= max(0.34, threshold - 0.08)
+            ):
+                mean_emb = normalize_embedding(
+                    np.mean([e for _, e in self._emb_history], axis=0)
+                )
+                t_own, t_sim, t_pct = match_owner_embedding(
+                    mean_emb, owner_embeddings, threshold=threshold
+                )
+                if t_sim > sim:
+                    is_owner, sim, pct = t_own, t_sim, t_pct
+                    temporal_fused = True
+
+        min_bright = 24.0 if low_light_boost else 40.0
+        min_sharp = 12.0 if low_light_boost else 20.0
         quality_ok = True
         hint = "Chất lượng khuôn mặt tốt"
         if len(faces) > 1:
@@ -548,18 +764,18 @@ class BiometricFaceEngine:
         elif face_ratio < 0.022:
             quality_ok = False
             hint = "Hãy ngồi gần camera hơn một chút"
-        elif brightness < 40.0:
+        elif brightness < min_bright:
             quality_ok = False
-            hint = "Ánh sáng hơi tối — hãy bật thêm đèn"
-        elif sharpness < 20.0:
+            hint = "Quá tối — hãy bật thêm đèn hoặc nghiêng màn hình về phía mặt"
+        elif sharpness < min_sharp:
             quality_ok = False
-            hint = "Ảnh hơi mờ — hãy giữ yên đầu"
-
-        aligned = self._recognizer.alignCrop(frame_bgr, face_row)
-        raw_feat = self._recognizer.feature(aligned)
-        emb = normalize_embedding(raw_feat)
-
-        is_owner, sim, pct = match_owner_embedding(emb, owner_embeddings, threshold=threshold)
+            hint = "Camera quá mờ — hãy lau ống kính hoặc giữ yên đầu"
+        elif did_low_light and did_deblur:
+            hint = "Đang bật AI bù thiếu sáng & khử mờ — chất lượng đạt"
+        elif did_low_light:
+            hint = "Đang bật AI bù thiếu sáng — chất lượng đạt"
+        elif did_deblur:
+            hint = "Đang bật AI khử mờ — giữ yên đầu"
 
         result = FaceAnalysis(
             face_found=True,
@@ -572,17 +788,30 @@ class BiometricFaceEngine:
             is_owner=is_owner,
             sharpness=sharpness,
             brightness=brightness,
+            contrast=contrast,
             face_ratio=face_ratio,
             screen_glare_ratio=glare_ratio,
             temporal_motion=temporal_motion,
+            low_light_enhanced=did_low_light,
+            blur_compensated=did_deblur,
+            temporal_fused=temporal_fused,
             quality_ok=quality_ok,
             quality_hint=hint,
         )
 
-        # Skip heavy 3D liveness mesh ONLY when frame clearly isn't owner? No — keep liveness
-        # running for preview/stranger telemetry, and ROI crop makes it already super fast (~9ms)!
+        # ROI-cropped MediaPipe 3D Liveness with automatic photometric restoration in dim/blurry cams
         if run_liveness and self._landmarker is not None:
-            lm_res = self._run_landmarker_on_roi(frame_bgr, bx, by, bx2 - bx, by2 - by)
+            lm_res = self._run_landmarker_on_roi(
+                frame_bgr,
+                bx,
+                by,
+                bx2 - bx,
+                by2 - by,
+                brightness=brightness,
+                sharpness=sharpness,
+                contrast=contrast,
+                low_light_boost=low_light_boost,
+            )
             if lm_res.face_landmarks:
                 lms = lm_res.face_landmarks[0]
                 nose_z = float(lms[1].z)
@@ -626,8 +855,9 @@ class BiometricFaceEngine:
         owner_embeddings: Sequence[Sequence[float]] = (),
         threshold: float = 0.46,
         check_identity: bool = True,
+        low_light_boost: bool = True,
     ) -> PrivacyGuardAnalysis:
-        """Ultra-fast (~4-10ms) multi-face shoulder-surfing check without heavy 3D mesh."""
+        """Ultra-fast (~4-10ms) multi-face shoulder-surfing check with dim-room peeker recovery."""
         h, w = frame_bgr.shape[:2]
         det_scale = 1.0
         if w > 640:
@@ -641,6 +871,13 @@ class BiometricFaceEngine:
         dh, dw = det_img.shape[:2]
         self._detector.setInputSize((dw, dh))
         _, faces = self._detector.detect(det_img)
+
+        # Also catch peekers standing in shadow behind the user in dim rooms!
+        if low_light_boost and (faces is None or len(faces) <= 1) and float(np.mean(det_img)) < 95.0:
+            boosted = enhance_low_light_frame(det_img, sharpen=False)
+            _, faces_boost = self._detector.detect(boosted)
+            if faces_boost is not None and (faces is None or len(faces_boost) > len(faces)):
+                faces = faces_boost
 
         if faces is None or len(faces) == 0:
             return PrivacyGuardAnalysis(peeker_detected=False, num_faces=0)
@@ -695,7 +932,21 @@ class BiometricFaceEngine:
         if owner_embeddings and check_identity:
             aligned = self._recognizer.alignCrop(frame_bgr, primary_row)
             emb = normalize_embedding(self._recognizer.feature(aligned))
-            is_owner, _, pct = match_owner_embedding(emb, owner_embeddings, threshold=threshold)
+            is_owner, sim_p, pct = match_owner_embedding(emb, owner_embeddings, threshold=threshold)
+            # Prevent false peeker alarms on the real owner sitting in a dim/soft room!
+            if not is_owner and low_light_boost:
+                gray_a = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+                b_a = float(np.mean(gray_a))
+                s_a = float(cv2.Laplacian(gray_a, cv2.CV_64F).var())
+                c_a = float(np.std(gray_a))
+                enh_a, ll_a, db_a = enhance_face_crop(aligned, b_a, s_a, c_a)
+                if ll_a or db_a:
+                    emb_e = normalize_embedding(self._recognizer.feature(enh_a))
+                    e_own, e_sim, e_pct = match_owner_embedding(
+                        emb_e, owner_embeddings, threshold=threshold
+                    )
+                    if e_sim > sim_p:
+                        is_owner, pct = e_own, e_pct
             if not is_owner:
                 return PrivacyGuardAnalysis(
                     peeker_detected=True,

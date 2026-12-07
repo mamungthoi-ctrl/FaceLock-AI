@@ -169,16 +169,24 @@ class LiveFacePreview(QWidget):
             p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag)
 
             if a.liveness_ready:
+                modes: list[str] = []
+                if a.low_light_enhanced:
+                    modes.append("Bù sáng")
+                if a.blur_compensated:
+                    modes.append("Khử mờ")
+                if a.temporal_fused:
+                    modes.append("Đa khung")
+                mode_sfx = f"  •  AI: {'+'.join(modes)}" if modes else ""
                 live_txt = (
-                    f"3D Depth: {a.depth_3d:.3f}  •  Nháy mắt: {a.blink_score:.2f}  •  "
-                    f"Góc đầu: {a.yaw_deg:+.0f}°/{a.pitch_deg:+.0f}°"
+                    f"3D: {a.depth_3d:.3f}  •  Mắt: {a.blink_score:.2f}  •  "
+                    f"Sáng: {a.brightness:.0f}  •  Nét: {a.sharpness:.0f}{mode_sfx}"
                 )
-                lw = p.fontMetrics().horizontalAdvance(live_txt) + 22
+                p.setFont(QFont("Segoe UI", 9))
+                lw = min(dw - 24.0, p.fontMetrics().horizontalAdvance(live_txt) + 22)
                 lr = QRectF(ox + 12, oy + dh - 36, lw, 26)
                 p.setBrush(QColor(15, 23, 42, 200))
                 p.drawRoundedRect(lr, 8, 8)
                 p.setPen(QColor("#CBD5E1"))
-                p.setFont(QFont("Segoe UI", 9))
                 p.drawText(lr, Qt.AlignmentFlag.AlignCenter, live_txt)
 
         if self._error:
@@ -762,6 +770,13 @@ class MainWindow(QMainWindow):
         th_row.addWidget(self.sl_thresh, 1)
         th_row.addWidget(self.lbl_thresh)
         f_bio.addRow("Ngưỡng khớp mặt (cao = chặt hơn):", th_row)
+
+        self.chk_low_light_boost = QCheckBox(
+            "AI tự động bù thiếu sáng & khử mờ camera (LAB CLAHE + gom đa khung hình, giữ nguyên bảo mật)"
+        )
+        self.chk_low_light_boost.setChecked(self.config.low_light_boost)
+        self.chk_low_light_boost.toggled.connect(lambda v: self._set_cfg("low_light_boost", v))
+        f_bio.addRow(self.chk_low_light_boost)
 
         self.chk_intruder = QCheckBox("Chụp ảnh người lạ nếu đứng trước màn hình khóa > 2 giây")
         self.chk_intruder.setChecked(self.config.capture_intruders)

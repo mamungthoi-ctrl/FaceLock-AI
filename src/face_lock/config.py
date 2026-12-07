@@ -21,6 +21,8 @@ class FaceLockConfig:
     match_threshold: float = 0.46
     # Liveness mode: "random_challenge" (anti-video + anti-photo), "blink", "blink_or_turn", "quick"
     liveness_mode: str = "random_challenge"
+    # Adaptive AI photometric restoration for dim rooms & soft/blurry webcams (0ms cost when bright!)
+    low_light_boost: bool = True
 
     # --- Apple Face ID On-Demand Camera Lifecycle ---
     scan_timeout_sec: int = 10

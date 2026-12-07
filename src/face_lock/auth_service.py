@@ -529,6 +529,7 @@ class FaceLockAuthServer:
                     owner_embeddings=cfg.owner_embeddings,
                     threshold=effective_threshold,
                     run_liveness=True,
+                    low_light_boost=cfg.low_light_boost,
                 )
                 best_pct = max(best_pct, analysis.confidence_pct)
                 unlocked, prog, _ = liveness.update(analysis)
@@ -558,6 +559,8 @@ class FaceLockAuthServer:
                         "verified": True,
                         "confidence": analysis.confidence_pct,
                         "elapsed_ms": elapsed_ms,
+                        "low_light_enhanced": analysis.low_light_enhanced,
+                        "blur_compensated": analysis.blur_compensated,
                         "domain": vault.get("domain", "."),
                         "username": vault.get("username", ""),
                         "sid": vault.get("sid", sid),

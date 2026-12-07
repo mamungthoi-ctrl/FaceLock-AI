@@ -366,6 +366,7 @@ class FaceLockWorker(QThread):
                         owner_embeddings=self.config.owner_embeddings,
                         threshold=self.config.match_threshold,
                         check_identity=do_id_check,
+                        low_light_boost=self.config.low_light_boost,
                     )
                     if do_id_check:
                         self._last_pg_id_check_ts = now
@@ -407,6 +408,7 @@ class FaceLockWorker(QThread):
                         owner_embeddings=self.config.owner_embeddings,
                         threshold=self.config.match_threshold,
                         run_liveness=False,
+                        low_light_boost=self.config.low_light_boost,
                     )
                     if analysis.face_found and analysis.is_owner:
                         # Owner is still sitting here watching/reading -> immediately shut cam OFF!
@@ -431,6 +433,7 @@ class FaceLockWorker(QThread):
                         owner_embeddings=self.config.owner_embeddings,
                         threshold=self.config.match_threshold,
                         run_liveness=True,
+                        low_light_boost=self.config.low_light_boost,
                     )
                     unlocked, prog, msg = self._liveness.update(analysis)
 
@@ -481,6 +484,7 @@ class FaceLockWorker(QThread):
                     owner_embeddings=self.config.owner_embeddings,
                     threshold=self.config.match_threshold,
                     run_liveness=need_liveness,
+                    low_light_boost=self.config.low_light_boost,
                 )
                 self.packet_ready.emit(
                     BiometricPacket(

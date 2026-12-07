@@ -90,13 +90,19 @@ class FaceCamera:
                                 c.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
                                 c.set(cv2.CAP_PROP_FPS, 30.0)
                                 c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                                # Gently re-trigger hardware autofocus on webcams that woke up soft/blurry
+                                try:
+                                    c.set(cv2.CAP_PROP_AUTOFOCUS, 1.0)
+                                except Exception:
+                                    pass
 
+                                # Let auto-exposure ramp up out of dark cold-start frames (0ms extra in bright rooms!)
                                 first_frame = None
-                                for _ in range(4):
+                                for _ in range(8):
                                     ok, frame = c.read()
                                     if ok and frame is not None and frame.size > 0:
                                         first_frame = frame
-                                        if float(np.mean(frame)) >= 6.0:
+                                        if float(np.mean(frame)) >= 26.0:
                                             break
                                 if first_frame is not None:
                                     if self.flip_horizontal:

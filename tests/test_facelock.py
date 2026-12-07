@@ -33,6 +33,8 @@ from face_lock.face_engine import (
     LivenessSession,
     PrivacyGuardAnalysis,
     PrivacyGuardTracker,
+    enhance_face_crop,
+    enhance_low_light_frame,
     match_owner_embedding,
     normalize_embedding,
 )
@@ -634,3 +636,97 @@ def test_compiled_credential_provider_dll_com_exports() -> None:
     assert cp_release(pcp) == 0
     assert cf_release(pcf) == 0
     assert dll.DllCanUnloadNow() == 0  # Clean 0-leak COM refcount!
+
+
+def test_low_light_and_deblur_photometric_restoration() -> None:
+    import cv2
+
+    # Build a synthetic structured face-like grayscale/color pattern
+    base = np.full((112, 112, 3), 120, dtype=np.uint8)
+    cv2.circle(base, (56, 56), 38, (145, 165, 195), -1)
+    cv2.circle(base, (42, 46), 6, (30, 35, 45), -1)
+    cv2.circle(base, (70, 46), 6, (30, 35, 45), -1)
+    cv2.ellipse(base, (56, 72), (14, 6), 0, 0, 180, (55, 60, 95), 2)
+
+    # 1) Well-lit & sharp crop -> ZERO modification (0ms fast path!)
+    out_bright, ll_b, db_b = enhance_face_crop(base, brightness=125.0, sharpness=85.0, contrast=45.0)
+    assert ll_b is False
+    assert db_b is False
+    assert out_bright is base
+
+    # 2) Dark + Gaussian-blurred webcam crop -> luminance & sharpness both recovered!
+    dark_blur = cv2.GaussianBlur((base.astype(np.float32) * 0.22).astype(np.uint8), (7, 7), 2.0)
+    g_before = cv2.cvtColor(dark_blur, cv2.COLOR_BGR2GRAY)
+    b_before = float(np.mean(g_before))
+    s_before = float(cv2.Laplacian(g_before, cv2.CV_64F).var())
+    c_before = float(np.std(g_before))
+    assert b_before < 45.0
+
+    restored, did_ll, did_db = enhance_face_crop(dark_blur, b_before, s_before, c_before)
+    g_after = cv2.cvtColor(restored, cv2.COLOR_BGR2GRAY)
+    b_after = float(np.mean(g_after))
+    s_after = float(cv2.Laplacian(g_after, cv2.CV_64F).var())
+    assert did_ll is True
+    assert did_db is True
+    assert b_after > b_before * 2.5
+    assert s_after > s_before * 2.0
+
+    # 3) Full-frame dim recovery lifts shadows significantly without clipping to white
+    frame_dim = cv2.resize(dark_blur, (320, 240))
+    frame_enh = enhance_low_light_frame(frame_dim, sharpen=True)
+    assert float(np.mean(frame_enh)) > float(np.mean(frame_dim)) * 2.5
+    assert float(np.mean(frame_enh)) < 230.0
+
+
+def test_liveness_dim_blur_grace_and_strict_stranger_rejection() -> None:
+    # 1) Real owner in dim/soft room experiences 2 brief motion-blur frames mid-blink -> still unlocks!
+    sess = LivenessSession("blink")
+    seq = [
+        FaceAnalysis(face_found=True, num_faces=1, is_owner=True, similarity=0.58, confidence_pct=88, liveness_ready=True, blink_score=0.14, depth_3d=0.04, brightness=48.0, sharpness=24.0, temporal_motion=1.8),
+        FaceAnalysis(face_found=True, num_faces=1, is_owner=True, similarity=0.55, confidence_pct=84, liveness_ready=True, blink_score=0.56, depth_3d=0.04, brightness=46.0, sharpness=22.0, temporal_motion=2.1),
+        # 2 consecutive motion-blurred frames during blink recovery (borderline similarity >= 0.35)
+        FaceAnalysis(face_found=True, num_faces=1, is_owner=False, similarity=0.39, confidence_pct=45, liveness_ready=True, blink_score=0.35, depth_3d=0.04, brightness=44.0, sharpness=16.0, temporal_motion=2.5),
+        FaceAnalysis(face_found=True, num_faces=1, is_owner=False, similarity=0.41, confidence_pct=48, liveness_ready=True, blink_score=0.22, depth_3d=0.04, brightness=45.0, sharpness=18.0, temporal_motion=2.2),
+        # Owner recovers clearly with eyes open -> streak rebuilds & blink stays valid!
+        FaceAnalysis(face_found=True, num_faces=1, is_owner=True, similarity=0.56, confidence_pct=86, liveness_ready=True, blink_score=0.15, depth_3d=0.04, brightness=48.0, sharpness=26.0, temporal_motion=1.9),
+        FaceAnalysis(face_found=True, num_faces=1, is_owner=True, similarity=0.58, confidence_pct=88, liveness_ready=True, blink_score=0.14, depth_3d=0.04, brightness=49.0, sharpness=28.0, temporal_motion=1.7),
+        FaceAnalysis(face_found=True, num_faces=1, is_owner=True, similarity=0.59, confidence_pct=90, liveness_ready=True, blink_score=0.14, depth_3d=0.04, brightness=49.0, sharpness=28.0, temporal_motion=1.7),
+    ]
+    unlocked = False
+    for fa in seq:
+        unlocked, _, _ = sess.update(fa)
+    assert unlocked is True
+
+    # 2) Low-similarity stranger in dim/blurry room NEVER gets motion-blur grace!
+    sess2 = LivenessSession("blink")
+    sess2.update(FaceAnalysis(face_found=True, num_faces=1, is_owner=True, similarity=0.60, confidence_pct=90, liveness_ready=True, blink_score=0.12, depth_3d=0.04))
+    sess2.update(FaceAnalysis(face_found=True, num_faces=1, is_owner=True, similarity=0.60, confidence_pct=90, liveness_ready=True, blink_score=0.62, depth_3d=0.04))
+    sess2.update(FaceAnalysis(face_found=True, num_faces=1, is_owner=True, similarity=0.60, confidence_pct=90, liveness_ready=True, blink_score=0.12, depth_3d=0.04))
+    assert sess2.blink_completed is True
+    # Stranger appears in dark blurry room (similarity 0.22 < 0.35) -> blink wiped immediately!
+    unlocked2, _, _ = sess2.update(
+        FaceAnalysis(face_found=True, num_faces=1, is_owner=False, similarity=0.22, confidence_pct=18, liveness_ready=True, blink_score=0.12, depth_3d=0.04, brightness=35.0, sharpness=14.0)
+    )
+    assert unlocked2 is False
+    assert sess2.blink_completed is False
+
+
+def test_low_light_config_default_preserves_integrity_seal(tmp_path: Path) -> None:
+    cfg = FaceLockConfig()
+    assert cfg.low_light_boost is True
+    cfg.set_pin("24680")
+    rng = np.random.default_rng(19)
+    cfg.set_owner_embeddings([normalize_embedding(rng.standard_normal(128)).tolist() for _ in range(3)], "Owner")
+
+    p = tmp_path / "facelock_config.json"
+    vdir = tmp_path / "vault"
+    key = b"K" * 32
+    save_config(cfg, p, seal_key=key, vault_dir=vdir)
+    loaded = load_config(p)
+    ok, status = verify_config_integrity(loaded, key=key, vault_dir=vdir)
+    assert ok is True and status == "valid"
+
+    # Toggling UX low_light_boost does NOT invalidate security seal
+    loaded.low_light_boost = False
+    ok2, status2 = verify_config_integrity(loaded, key=key, vault_dir=vdir)
+    assert ok2 is True and status2 == "valid"
