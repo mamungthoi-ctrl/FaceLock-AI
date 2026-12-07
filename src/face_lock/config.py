@@ -165,7 +165,9 @@ def save_config(
         data["integrity_mac"] = mac
     except Exception:
         pass
-    target.write_text(
+    tmp_path = target.with_suffix(target.suffix + ".tmp")
+    tmp_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    tmp_path.replace(target)

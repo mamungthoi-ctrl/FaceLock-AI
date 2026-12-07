@@ -87,6 +87,12 @@ if ($existingTask) {
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 }
+# Stop any stale background Python auth/GUI processes so old code cannot overwrite signed config!
+Get-CimInstance Win32_Process | Where-Object {
+    ($_.Name -match '^pythonw?\.exe$') -and ($_.CommandLine -match 'run_auth_service\.py|face_lock\.main|run_startup\.py')
+} | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
 
 $action = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$ServiceScript`" --strict-acl" -WorkingDirectory $FaceLockRoot
 $trigger = New-ScheduledTaskTrigger -AtStartup

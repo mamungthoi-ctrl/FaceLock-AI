@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "face-lock"
-version = "1.2.0"
+version = "1.2.1"
 description = "FaceLock AI — Mở khóa khuôn mặt 128-D + Liveness 3D + Windows Win+L + Apple Liquid Glass 165 FPS + Chống nhìn trộm"
 readme = "README.md"
 license = { text = "MIT" }

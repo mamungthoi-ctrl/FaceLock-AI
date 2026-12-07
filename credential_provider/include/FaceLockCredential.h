@@ -100,6 +100,8 @@ private:
     ICredentialProviderCredentialEvents* _pEvents = nullptr;
     FaceLockProvider* _pOwnerProvider = nullptr;  // non-owning back-pointer cleared on release
 
+    std::atomic<bool> _selected{false};
+    std::atomic<bool> _manualWakeRequested{false};
     std::atomic<bool> _scanCancelled{false};
     std::atomic<bool> _scanRunning{false};
     std::thread _scanThread;

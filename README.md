@@ -1,7 +1,7 @@
 # FaceLock AI — Mở khóa Khuôn mặt chuẩn Apple Face ID cho Windows 10/11
 
 > **Tác giả:** [mamungthoi-ctrl](https://github.com/mamungthoi-ctrl)  
-> **Phiên bản:** `v1.2.0` • **100% Offline** • **Windows 10/11 x64**
+> **Phiên bản:** `v1.2.1` • **100% Offline** • **Windows 10/11 x64**
 
 Ứng dụng mở khóa máy tính Windows bằng khuôn mặt dùng webcam thường, kết hợp **OpenCV YuNet + SFace 128-D**, **MediaPipe 3D Anti-Spoof Liveness**, **Windows Credential Provider V2 (C++20 COM DLL)** cho màn hình khóa gốc **`Win + L` & bật nguồn máy**, giao diện **Apple Liquid Glass Dynamic Island 165 FPS** và **Chống nhìn trộm phía sau (Privacy Guard)**.
 
@@ -9,9 +9,9 @@
 
 ## Tải bộ cài nhanh (không cần cài Python hay Visual Studio)
 
-👉 Tải trực tiếp **`FaceLockAI_Setup_v1.2.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
+👉 Tải trực tiếp **`FaceLockAI_Setup_v1.2.1.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
 
-1. Chạy `FaceLockAI_Setup_v1.2.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
+1. Chạy `FaceLockAI_Setup_v1.2.1.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
 2. Mở **FaceLock AI** → bấm **Đăng ký khuôn mặt** (5 góc) → **Đặt mã PIN dự phòng**.
 3. Vào tab **Màn hình khóa gốc (Win+L)** → bấm **Lưu mật khẩu Windows (DPAPI)** để dùng mở khóa ngay ở **`Win + L`** và khi bật nguồn máy.
 

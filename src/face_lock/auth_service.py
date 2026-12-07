@@ -504,14 +504,19 @@ class FaceLockAuthServer:
             last_id = -1
             best_pct = 0
             stranger_since: float | None = None
+            saw_stranger_or_spoof = False
             while not self._stop_evt.is_set() and not self._cancel_scan_evt.is_set():
                 now_loop = time.monotonic()
                 if now_loop >= deadline:
-                    reason = self._record_failed_attempt(sid_key)
+                    if saw_stranger_or_spoof:
+                        reason = self._record_failed_attempt(sid_key)
+                    else:
+                        reason = "Hết nhịp quét FaceID — nhích chuột hoặc bấm Quét FaceID để quét lại"
                     return {
                         "ok": False,
                         "verified": False,
                         "reason": reason,
+                        "empty_timeout": not saw_stranger_or_spoof,
                     }
                 # Event-driven 0ms wakeup when the next camera frame arrives!
                 pkt = cam.wait_for_frame(last_id, timeout=0.06)
@@ -530,17 +535,17 @@ class FaceLockAuthServer:
                 if analysis.face_found and analysis.is_owner and prog > 0.3:
                     deadline = max(deadline, time.monotonic() + 3.0)
 
-                # Capture intruder/spoof evidence during Win+L attempts!
-                if cfg.capture_intruders and analysis.face_found and (
-                    not analysis.is_owner or analysis.spoof_suspected
-                ):
-                    if stranger_since is None:
-                        stranger_since = now_loop
-                    elif (now_loop - stranger_since) >= 1.5:
-                        tag = "SPOOF" if analysis.spoof_suspected else "INTRUDER"
-                        self._save_winlogon_intruder(
-                            pkt.frame_bgr, analysis.bbox, analysis.confidence_pct, tag
-                        )
+                # Track real stranger/spoof attempts separately from empty-chair timeouts
+                if analysis.face_found and (not analysis.is_owner or analysis.spoof_suspected):
+                    saw_stranger_or_spoof = True
+                    if cfg.capture_intruders:
+                        if stranger_since is None:
+                            stranger_since = now_loop
+                        elif (now_loop - stranger_since) >= 1.5:
+                            tag = "SPOOF" if analysis.spoof_suspected else "INTRUDER"
+                            self._save_winlogon_intruder(
+                                pkt.frame_bgr, analysis.bbox, analysis.confidence_pct, tag
+                            )
                 else:
                     stranger_since = None
 

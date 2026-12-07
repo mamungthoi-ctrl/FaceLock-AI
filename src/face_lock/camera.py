@@ -66,53 +66,69 @@ class FaceCamera:
             if fallback_idx not in indices_to_try:
                 indices_to_try.append(fallback_idx)
 
-        for try_idx in indices_to_try:
-            # Prefer previously proven backend first to avoid 500-900ms probe stalls
-            default_backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY]
-            cached = self._cached_backend.get(try_idx)
-            if cached in default_backends:
-                backends = [cached] + [b for b in default_backends if b != cached]
-            else:
-                backends = default_backends
+        # Up to 2 full attempts: if Windows USB selective-suspend put the webcam to sleep,
+        # attempt #2 after a 350ms USB resume pause cleanly wakes the hardware!
+        for attempt in range(2):
+            for try_idx in indices_to_try:
+                default_backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY]
+                cached = self._cached_backend.get(try_idx) if attempt == 0 else None
+                if cached in default_backends:
+                    backends = [cached] + [b for b in default_backends if b != cached]
+                else:
+                    backends = default_backends
 
-            for backend in backends:
-                try:
-                    c = cv2.VideoCapture(try_idx, backend)
-                    if c is not None and c.isOpened():
-                        # Request MJPG + 640x480 @ 30fps for fast USB warm-up & low latency
-                        c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                        c.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
-                        c.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
-                        c.set(cv2.CAP_PROP_FPS, 30.0)
-                        c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                for backend in backends:
+                    # Try fast MJPG first; if driver rejects MJPG on wake, fall back to native format
+                    for use_mjpg in (True, False):
+                        c = None
+                        try:
+                            c = cv2.VideoCapture(try_idx, backend)
+                            if c is not None and c.isOpened():
+                                if use_mjpg:
+                                    c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                                c.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
+                                c.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
+                                c.set(cv2.CAP_PROP_FPS, 30.0)
+                                c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-                        # Grab first usable frame (skip up to 2 pitch-black auto-exposure init frames)
-                        first_frame = None
-                        for _ in range(3):
-                            ok, frame = c.read()
-                            if ok and frame is not None and frame.size > 0:
-                                first_frame = frame
-                                if float(np.mean(frame)) >= 8.0:
+                                first_frame = None
+                                for _ in range(4):
+                                    ok, frame = c.read()
+                                    if ok and frame is not None and frame.size > 0:
+                                        first_frame = frame
+                                        if float(np.mean(frame)) >= 6.0:
+                                            break
+                                if first_frame is not None:
+                                    if self.flip_horizontal:
+                                        first_frame = cv2.flip(first_frame, 1)
+                                    with self._cond:
+                                        self._frame_id += 1
+                                        self._latest = CameraFrame(
+                                            first_frame, time.monotonic(), self._frame_id
+                                        )
+                                        self._cond.notify_all()
+                                    cap = c
+                                    self.camera_index = try_idx
+                                    self._cached_backend[try_idx] = backend
                                     break
-                        if first_frame is not None:
-                            if self.flip_horizontal:
-                                first_frame = cv2.flip(first_frame, 1)
-                            with self._cond:
-                                self._frame_id += 1
-                                self._latest = CameraFrame(
-                                    first_frame, time.monotonic(), self._frame_id
-                                )
-                                self._cond.notify_all()
-                            cap = c
-                            self.camera_index = try_idx
-                            self._cached_backend[try_idx] = backend
-                            break
-                    if c is not None:
-                        c.release()
-                except Exception:
-                    continue
+                            if c is not None:
+                                c.release()
+                        except Exception:
+                            if c is not None:
+                                try:
+                                    c.release()
+                                except Exception:
+                                    pass
+                            continue
+                    if cap is not None:
+                        break
+                if cap is not None:
+                    break
             if cap is not None:
                 break
+            self._cached_backend.clear()
+            if attempt == 0:
+                time.sleep(0.35)
 
         if cap is None:
             self._error = (

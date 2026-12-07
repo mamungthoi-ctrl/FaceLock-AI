@@ -8,6 +8,7 @@ namespace facelock {
 struct FaceScanResult {
     bool ok = false;
     bool verified = false;
+    bool empty_timeout = false;
     int confidence = 0;
     std::wstring domain;
     std::wstring username;

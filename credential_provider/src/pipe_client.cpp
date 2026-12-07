@@ -255,6 +255,7 @@ FaceScanResult RequestFaceScan(
     const std::string respNonce = ExtractJsonString(resp, "nonce");
     res.ok = ExtractJsonBool(resp, "ok", false);
     res.verified = ExtractJsonBool(resp, "verified", false);
+    res.empty_timeout = ExtractJsonBool(resp, "empty_timeout", false);
     res.confidence = ExtractJsonInt(resp, "confidence", 0);
     res.domain = Utf8ToWide(ExtractJsonString(resp, "domain"));
     res.username = Utf8ToWide(ExtractJsonString(resp, "username"));

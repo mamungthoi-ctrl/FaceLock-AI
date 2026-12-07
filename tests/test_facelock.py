@@ -399,6 +399,9 @@ def test_auth_service_rejects_tampered_config_and_enforces_lockout(tmp_path: Pat
     msg5 = srv._record_failed_attempt(sid)
     assert "120 giây" in msg5
 
+    # 4) Empty-chair timeout must NOT increment brute-force lockout counter!
+    assert srv._failed_attempts.get("S-1-5-21-EMPTY", 0) == 0
+
 
 def test_windows_system_events_decode_power_display_and_session() -> None:
     hook = WindowsEventHook()

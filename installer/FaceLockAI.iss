@@ -1,6 +1,6 @@
 ; FaceLock AI - Official Windows x64 Setup Script (Inno Setup 6)
 #define MyAppName "FaceLock AI"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.2.1"
 #define MyAppPublisher "mamungthoi-ctrl"
 #define MyAppURL "https://github.com/mamungthoi-ctrl/FaceLock-AI"
 #define MyAppExeName "FaceLockAI.exe"
@@ -22,7 +22,7 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\release
-OutputBaseFilename=FaceLockAI_Setup_v1.2
+OutputBaseFilename=FaceLockAI_Setup_v1.2.1
 SetupIconFile=facelock.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}

@@ -107,16 +107,21 @@ void FaceLockCredential::UpdateStatusText(const std::wstring& text) {
 void FaceLockCredential::StartScanThread() {
     StopScanThread();
     _scanCancelled.store(false);
+    _manualWakeRequested.store(false);
     _scanRunning.store(true);
-
-    UpdateStatusText(L"Đang bật cảm biến FaceLock AI — Hãy nhìn camera & nháy mắt...");
 
     // Keep credential alive while background thread runs
     AddRef();
     _scanThread = std::thread([this]() {
-        FaceScanResult res = RequestFaceScan(_userSid, _username, 10);
+        while (!_scanCancelled.load() && _selected.load()) {
+            _manualWakeRequested.store(false);
+            UpdateStatusText(L"Đang bật cảm biến FaceLock AI — Hãy nhìn camera & nháy mắt...");
 
-        if (!_scanCancelled.load()) {
+            FaceScanResult res = RequestFaceScan(_userSid, _username, 10);
+            if (_scanCancelled.load()) {
+                break;
+            }
+
             if (res.ok && res.verified && !res.dpapi_b64.empty()) {
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
@@ -137,11 +142,57 @@ void FaceLockCredential::StartScanThread() {
                 if (owner) {
                     owner->NotifyCredentialsChanged();
                 }
-            } else {
-                std::wstring msg = res.reason.empty()
-                                       ? L"Chưa xác thực được — Bấm 'Quét FaceID' để thử lại."
-                                       : res.reason;
-                UpdateStatusText(msg);
+                break;
+            }
+
+            std::wstring msg = res.reason.empty()
+                                   ? L"Chưa xác thực được — Bấm 'Quét FaceID' để thử lại."
+                                   : res.reason;
+            UpdateStatusText(msg);
+
+            // Only enter 0%-camera passive return-wake watcher after an empty-chair timeout!
+            // Never auto-loop after stranger/spoof/lockout/config errors.
+            if (!res.empty_timeout || !_selected.load() || _scanCancelled.load()) {
+                break;
+            }
+
+            LASTINPUTINFO lii{};
+            lii.cbSize = sizeof(lii);
+            DWORD baselineTime = GetLastInputInfo(&lii) ? lii.dwTime : GetTickCount();
+            DWORD quietSince = GetTickCount();
+            bool sawQuiet = false;
+            bool shouldRescan = false;
+
+            while (!_scanCancelled.load() && _selected.load()) {
+                Sleep(220);
+                if (_scanCancelled.load() || !_selected.load()) {
+                    break;
+                }
+                if (_manualWakeRequested.load()) {
+                    shouldRescan = true;
+                    break;
+                }
+                LASTINPUTINFO cur{};
+                cur.cbSize = sizeof(cur);
+                if (!GetLastInputInfo(&cur)) {
+                    continue;
+                }
+                if (!sawQuiet) {
+                    if (cur.dwTime != baselineTime) {
+                        baselineTime = cur.dwTime;
+                        quietSince = GetTickCount();
+                    } else if (GetTickCount() - quietSince >= 2500) {
+                        sawQuiet = true;
+                    }
+                } else if (cur.dwTime != baselineTime) {
+                    // User returned after being away & nudged mouse or tapped a key -> wake camera!
+                    shouldRescan = true;
+                    break;
+                }
+            }
+
+            if (!shouldRescan) {
+                break;
             }
         }
         _scanRunning.store(false);
@@ -217,6 +268,7 @@ IFACEMETHODIMP FaceLockCredential::Advise(ICredentialProviderCredentialEvents* p
 }
 
 IFACEMETHODIMP FaceLockCredential::UnAdvise() {
+    _selected.store(false);
     StopScanThread();
     if (_pEvents) {
         _pEvents->Release();
@@ -227,6 +279,7 @@ IFACEMETHODIMP FaceLockCredential::UnAdvise() {
 
 IFACEMETHODIMP FaceLockCredential::SetSelected(BOOL* pbAutoLogon) {
     if (!pbAutoLogon) return E_INVALIDARG;
+    _selected.store(true);
     *pbAutoLogon = IsVerifiedReady() ? TRUE : FALSE;
     // On-demand Apple Face ID behavior: wake camera ONLY when tile is selected!
     if (!*pbAutoLogon && !_scanRunning.load()) {
@@ -237,6 +290,7 @@ IFACEMETHODIMP FaceLockCredential::SetSelected(BOOL* pbAutoLogon) {
 
 IFACEMETHODIMP FaceLockCredential::SetDeselected() {
     // User switched to Password tile -> immediately cancel scan & shut camera OFF!
+    _selected.store(false);
     StopScanThread();
     UpdateStatusText(L"Camera đã tắt — Chọn lại FaceLock AI để quét.");
     return S_OK;
@@ -397,8 +451,11 @@ IFACEMETHODIMP FaceLockCredential::GetSerialization(
     }
 
     if (!ready) {
-        // User clicked Submit/Retry button -> kick off a fresh on-demand FaceID scan!
-        if (!_scanRunning.load()) {
+        // User clicked Submit/Retry button -> immediately wake passive watcher or kick off fresh scan!
+        _selected.store(true);
+        if (_scanRunning.load()) {
+            _manualWakeRequested.store(true);
+        } else {
             StartScanThread();
         }
         if (ppwszOptionalStatusText) {
