@@ -41,7 +41,7 @@ from .config import (
 )
 from .cred_vault import default_vault_dir, load_vault_record
 from .integrity import SEAL_KEY_FILENAME
-from .face_engine import BiometricFaceEngine, LivenessSession
+from .face_engine import CHALLENGE_PROMPTS, BiometricFaceEngine, LivenessSession
 
 DEFAULT_PIPE_NAME = r"\\.\pipe\FaceLockAuthPipe"
 
@@ -474,18 +474,21 @@ class FaceLockAuthServer:
         timeout_sec = float(req.get("timeout", cfg.scan_timeout_sec or 10))
         timeout_sec = max(4.0, min(25.0, timeout_sec))
 
-        # 3. Hard security floor on Win+L: NEVER allow weak threshold or quick no-liveness mode!
+        # 3. Hard security floor on Win+L: NEVER allow weak threshold or loose blink_or_turn / quick!
         effective_threshold = max(MIN_WINLOGON_THRESHOLD, float(cfg.match_threshold))
-        effective_mode = (
-            "blink_or_turn"
-            if cfg.liveness_mode in ("random_challenge", "quick")
-            else cfg.liveness_mode
-        )
+        req_challenge = str(req.get("challenge", "")).strip()
+        if req_challenge in CHALLENGE_PROMPTS:
+            # Cryptographically random interactive challenge displayed live on Win+L tile!
+            liveness = LivenessSession("random_challenge", fixed_challenge=req_challenge)
+        elif cfg.liveness_mode in ("random_challenge", "quick"):
+            # Legacy Win+L client fallback: still require 2 distinct blinks (defeats casual videos!)
+            liveness = LivenessSession("random_challenge", fixed_challenge="blink_twice")
+        else:
+            liveness = LivenessSession(cfg.liveness_mode)
 
         t_start = time.perf_counter()
         engine = self._get_engine()
         engine.reset_temporal()
-        liveness = LivenessSession(effective_mode)
         cam = FaceCamera(
             camera_index=cfg.camera_index,
             flip_horizontal=cfg.flip_horizontal,
@@ -505,6 +508,8 @@ class FaceLockAuthServer:
             best_pct = 0
             stranger_since: float | None = None
             saw_stranger_or_spoof = False
+            spoof_frames = 0
+            last_spoof_reason = ""
             while not self._stop_evt.is_set() and not self._cancel_scan_evt.is_set():
                 now_loop = time.monotonic()
                 if now_loop >= deadline:
@@ -537,17 +542,44 @@ class FaceLockAuthServer:
                     deadline = max(deadline, time.monotonic() + 3.0)
 
                 # Track real stranger/spoof attempts separately from empty-chair timeouts
-                if analysis.face_found and (not analysis.is_owner or analysis.spoof_suspected):
+                if analysis.face_found and analysis.spoof_suspected:
+                    saw_stranger_or_spoof = True
+                    spoof_frames += 1
+                    last_spoof_reason = analysis.spoof_reason or "màn hình / video giả"
+                    # Fast fail on confirmed phone/video/photo presentation attack (4 frames ~0.25s)!
+                    if spoof_frames >= 4:
+                        if cfg.capture_intruders:
+                            self._save_winlogon_intruder(
+                                pkt.frame_bgr, analysis.bbox, analysis.confidence_pct, "SPOOF"
+                            )
+                        self._log(
+                            f"CANH BAO BAO MAT: Chan gia mao tren Win+L ({last_spoof_reason}, real={analysis.pad_real_prob:.3f})!"
+                        )
+                        lock_msg = self._record_failed_attempt(sid_key)
+                        reason_out = (
+                            lock_msg
+                            if "Tạm khóa" in lock_msg or "Chờ 15 giây" in lock_msg
+                            else f"⚠ Từ chối giả mạo ({last_spoof_reason}) — Đã lưu ảnh!"
+                        )
+                        return {
+                            "ok": False,
+                            "verified": False,
+                            "reason": reason_out,
+                            "spoof_blocked": True,
+                            "empty_timeout": False,
+                        }
+                elif analysis.face_found and not analysis.is_owner:
+                    spoof_frames = max(0, spoof_frames - 1)
                     saw_stranger_or_spoof = True
                     if cfg.capture_intruders:
                         if stranger_since is None:
                             stranger_since = now_loop
                         elif (now_loop - stranger_since) >= 1.5:
-                            tag = "SPOOF" if analysis.spoof_suspected else "INTRUDER"
                             self._save_winlogon_intruder(
-                                pkt.frame_bgr, analysis.bbox, analysis.confidence_pct, tag
+                                pkt.frame_bgr, analysis.bbox, analysis.confidence_pct, "INTRUDER"
                             )
                 else:
+                    spoof_frames = max(0, spoof_frames - 1)
                     stranger_since = None
 
                 if unlocked:

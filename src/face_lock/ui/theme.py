@@ -176,4 +176,52 @@ QTabBar::tab:selected {
     background-color: rgba(255, 255, 255, 0.12);
     color: #FFFFFF;
 }
+
+QTabBar QToolButton {
+    background-color: #1A1D26;
+    color: #F5F5F7;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+}
+
+QScrollArea {
+    border: none;
+    background: transparent;
+}
+
+QScrollArea > QWidget > QWidget {
+    background: transparent;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 7px;
+    margin: 4px 1px;
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 7px;
+    margin: 1px 4px;
+}
+
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+    background: rgba(255, 255, 255, 0.18);
+    border-radius: 3px;
+    min-height: 28px;
+    min-width: 28px;
+}
+
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
+    background: rgba(255, 255, 255, 0.30);
+}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
+    height: 0px;
+    width: 0px;
+}
 """

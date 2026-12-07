@@ -21,7 +21,8 @@ struct FaceScanResult {
 FaceScanResult RequestFaceScan(
     const std::wstring& userSid,
     const std::wstring& username,
-    int timeoutSeconds = 10
+    int timeoutSeconds = 12,
+    const std::string& challenge = ""
 );
 
 // Immediately signal FaceLockAuthService to cancel an active scan and shut camera OFF.

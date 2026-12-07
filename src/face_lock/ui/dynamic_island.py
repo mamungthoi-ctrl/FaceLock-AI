@@ -623,21 +623,25 @@ class DynamicIslandWindow(QWidget):
         if not self._is_locked or self._in_standby:
             return
         self._face_found = pkt.analysis.face_found
-        self._is_owner = pkt.analysis.is_owner
+        self._is_owner = pkt.analysis.is_owner and not pkt.analysis.spoof_suspected
         self._liveness_progress = pkt.liveness_progress
         self._scan_rem = pkt.scan_remaining_sec
 
         raw = pkt.liveness_text or ""
-        if "TRÁI" in raw:
-            self._status_text = "Nghiêng nhẹ trái"
+        if pkt.analysis.spoof_suspected or "giả" in raw:
+            self._status_text = "Từ chối video/ảnh giả"
+        elif "TRÁI" in raw:
+            self._status_text = "Xoay rõ sang trái"
         elif "PHẢI" in raw:
-            self._status_text = "Nghiêng nhẹ phải"
+            self._status_text = "Xoay rõ sang phải"
+        elif "THÊM 1 LẦN" in raw:
+            self._status_text = "Nháy thêm 1 lần"
+        elif "2 LẦN" in raw:
+            self._status_text = "Nháy mắt 2 lần"
         elif "NHÁY MẮT" in raw or "Nháy mắt" in raw:
             self._status_text = "Nháy mắt nhẹ"
         elif "nhiều khuôn mặt" in raw:
             self._status_text = "Chỉ 1 người"
-        elif "giả" in raw:
-            self._status_text = "Từ chối ảnh giả"
         elif pkt.analysis.face_found and not pkt.analysis.is_owner:
             self._status_text = "Không khớp"
         elif pkt.analysis.face_found and pkt.analysis.is_owner:

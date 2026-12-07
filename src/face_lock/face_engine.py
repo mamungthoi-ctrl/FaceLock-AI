@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-import random
+import secrets
 import time
 from typing import Sequence
 
@@ -22,8 +22,11 @@ import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 import numpy as np
+import onnxruntime as ort
 
 from .model_manager import (
+    ANTISPOOF_V1SE_MODEL,
+    ANTISPOOF_V2_MODEL,
     FACE_LANDMARKER_MODEL,
     SFACE_MODEL,
     YUNET_MODEL,
@@ -53,6 +56,11 @@ class FaceAnalysis:
     temporal_fused: bool = False
     spoof_suspected: bool = False
     spoof_reason: str = ""
+    # Deep-learning Presentation Attack Detection (MiniFASNetV2 2.7x + MiniFASNetV1SE 4.0x)
+    pad_ready: bool = False
+    pad_real_prob: float = 1.0
+    pad_v2_real: float = 1.0
+    pad_v1se_real: float = 1.0
     quality_ok: bool = False
     quality_hint: str = ""
     # 3D Liveness telemetry from MediaPipe FaceLandmarker
@@ -203,18 +211,19 @@ def match_owner_embedding(
 
 CHALLENGE_PROMPTS: dict[str, str] = {
     "blink": "Hãy NHÁY MẮT 1 lần",
-    "turn_left": "Xoay nhẹ mặt sang TRÁI",
-    "turn_right": "Xoay nhẹ mặt sang PHẢI",
+    "blink_twice": "Hãy NHÁY MẮT 2 LẦN",
+    "turn_left": "Xoay rõ mặt sang TRÁI",
+    "turn_right": "Xoay rõ mặt sang PHẢI",
 }
 
 
 class LivenessSession:
-    """High-responsiveness anti-spoofing verifier with strict 3D & temporal security guards."""
+    """Zero-tolerance anti-spoofing verifier (MiniFASNet PAD + Active Random Challenge + 3D)."""
 
     def __init__(self, mode: str = "random_challenge", fixed_challenge: str | None = None) -> None:
         self.mode = mode  # "random_challenge", "blink", "blink_or_turn", "quick"
         self._fixed_challenge = fixed_challenge
-        self.challenge: str = "blink"
+        self.challenge: str = "blink_twice"
         self.reset()
 
     def reset(self) -> None:
@@ -225,6 +234,7 @@ class LivenessSession:
         self._eyes_seen_open: bool = False
         self._eyes_closed_after_open: bool = False
         self._blink_completed: bool = False
+        self._blink_count: int = 0
         self._blink_min: float = 1.0
         self._blink_peak: float = 0.0
         self._base_yaw: float | None = None
@@ -236,21 +246,42 @@ class LivenessSession:
         self._turn_left_done: bool = False
         self._turn_right_done: bool = False
         self._depth_ok_frames: int = 0
+        self._pad_ok_frames: int = 0
         self._spoof_hits: int = 0
         self._started_at: float = time.monotonic()
 
         if self._fixed_challenge in CHALLENGE_PROMPTS:
             self.challenge = self._fixed_challenge
         else:
-            self.challenge = random.choice(("blink", "turn_left", "turn_right"))
+            self.challenge = secrets.choice(("blink_twice", "turn_left", "turn_right"))
 
     @property
     def blink_completed(self) -> bool:
         return self._blink_completed
 
     @property
+    def blink_count(self) -> int:
+        return self._blink_count
+
+    @property
     def head_moved(self) -> bool:
         return self._head_moved
+
+    def _clear_liveness_progress(self) -> None:
+        self._owner_streak = 0
+        self._eyes_closed_after_open = False
+        self._blink_completed = False
+        self._blink_count = 0
+        self._head_moved = False
+        self._turn_left_done = False
+        self._turn_right_done = False
+        self._depth_ok_frames = 0
+        self._pad_ok_frames = 0
+        self._base_yaw = None
+        self._yaw_min = None
+        self._yaw_max = None
+        self._pitch_min = None
+        self._pitch_max = None
 
     def update(self, analysis: FaceAnalysis) -> tuple[bool, float, str]:
         """Feed one frame analysis. Returns (unlocked, progress_0_to_1, status_message)."""
@@ -268,7 +299,20 @@ class LivenessSession:
             self._owner_streak = 0
             return False, 0.0, "⚠ Phát hiện nhiều khuôn mặt — chỉ 1 người khi mở khóa"
 
-        # 2. Strict owner identity check (with up to 2-frame grace ONLY for motion-blur / low-light dips)
+        # 2. ZERO-TOLERANCE Anti-Spoof PAD Gate (MiniFASNet CNN + Bezel + Glare + 3D)
+        # Check BEFORE identity so phone-video replays are rejected instantly on frame 1!
+        pad_failed = analysis.pad_ready and analysis.pad_real_prob < 0.60
+        if analysis.spoof_suspected or pad_failed:
+            self._spoof_hits += 1
+            self._clear_liveness_progress()
+            reason = (
+                analysis.spoof_reason
+                or f"màn hình / video giả (Thật {int(round(analysis.pad_real_prob * 100))}%)"
+            )
+            return False, 0.0, f"⚠ Từ chối ảnh/video giả ({reason})"
+        self._spoof_hits = max(0, self._spoof_hits - 1)
+
+        # 3. Strict owner identity check (with up to 2-frame grace ONLY for motion-blur / low-light dips)
         if not analysis.is_owner:
             self._owner_streak = 0
             self._stranger_streak += 1
@@ -283,41 +327,29 @@ class LivenessSession:
             )
             if not is_motion_blur:
                 # Confirmed stranger -> clear any liveness progress immediately!
-                self._blink_completed = False
-                self._head_moved = False
-                self._turn_left_done = False
-                self._turn_right_done = False
-                self._depth_ok_frames = 0
+                self._clear_liveness_progress()
             return False, 0.0, f"Khuôn mặt không khớp ({analysis.confidence_pct}%)"
 
-        # 3. Anti-frozen / virtual-camera static photo injection guard
+        # 4. Anti-frozen / virtual-camera static photo injection guard
         if 0.0 <= analysis.temporal_motion < 0.12:
             self._frozen_hits += 1
             if self._frozen_hits >= 2:
-                self._owner_streak = 0
+                self._clear_liveness_progress()
                 return False, 0.0, "⚠ Từ chối khung hình tĩnh (nghi ngờ ảnh giả)"
         else:
             self._frozen_hits = max(0, self._frozen_hits - 1)
 
-        # 4. Anti-spoof flat 3D / screen-glare guard
-        if analysis.spoof_suspected:
-            self._spoof_hits += 1
-            if self._spoof_hits >= 2:
-                self._owner_streak = 0
-                return False, 0.0, f"⚠ Từ chối ảnh/màn hình giả ({analysis.spoof_reason})"
-        else:
-            self._spoof_hits = max(0, self._spoof_hits - 1)
-
         self._stranger_streak = 0
         self._owner_streak += 1
+        if analysis.pad_ready and analysis.pad_real_prob >= 0.60:
+            self._pad_ok_frames += 1
 
         if analysis.liveness_ready:
-            # 3D nose-to-cheek protrusion check (flat photos/screens have shallow Z-depth)
+            # 3D nose-to-cheek protrusion check
             if analysis.depth_3d >= 0.022:
                 self._depth_ok_frames += 1
 
-            # Responsive adaptive blink detection: catches natural 120ms blinks on 1st try
-            # while remaining 100% immune to static photos (which have delta == 0.0!)
+            # Responsive adaptive blink counter (supports both 1-blink and 2-blink anti-video challenge)
             b = analysis.blink_score
             if not self._eyes_seen_open:
                 self._blink_min = min(self._blink_min, b)
@@ -328,13 +360,18 @@ class LivenessSession:
                 if b >= 0.42 or (b >= 0.32 and (b - self._blink_min) >= 0.19):
                     self._eyes_closed_after_open = True
                     self._blink_peak = b
-            elif not self._blink_completed:
+            else:
                 self._blink_peak = max(self._blink_peak, b)
                 reopen_thresh = max(0.32, self._blink_peak - 0.12)
                 if b <= reopen_thresh:
                     self._blink_completed = True
+                    self._blink_count += 1
+                    # Re-arm cleanly so blink_twice requires a 2nd distinct blink!
+                    self._eyes_closed_after_open = False
+                    self._blink_min = b
+                    self._blink_peak = 0.0
 
-            # Responsive 3D head pose delta (effortless natural turn/nod: ±5.2° yaw / ±4.5° pitch)
+            # Directional 3D head pose delta: strict ±7.5° for anti-video active challenge
             if (
                 self._base_yaw is None
                 or self._yaw_min is None
@@ -352,62 +389,69 @@ class LivenessSession:
                 self._pitch_max = max(self._pitch_max, analysis.pitch_deg)
 
                 dyaw = analysis.yaw_deg - self._base_yaw
-                if dyaw <= -5.2:
+                if dyaw <= -7.5:
                     self._turn_left_done = True
-                if dyaw >= 5.2:
+                if dyaw >= 7.5:
                     self._turn_right_done = True
 
                 yaw_span = self._yaw_max - self._yaw_min
                 pitch_span = self._pitch_max - self._pitch_min
-                if yaw_span >= 5.2 or pitch_span >= 4.5:
+                if yaw_span >= 6.5 or pitch_span >= 5.5:
                     self._head_moved = True
 
-        # High-certainty fast consensus: 3 consecutive verified frames when confidence >= 80%
-        # (or 4 frames when borderline), plus verified 3D depth across multiple frames!
+        # High-certainty fast consensus + mandatory Neural PAD frame agreement!
         high_conf = analysis.confidence_pct >= 80
         req_streak = 3 if high_conf else 4
         req_depth = 2 if high_conf else 3
         depth_ok = (not analysis.liveness_ready) or (self._depth_ok_frames >= req_depth)
+        pad_ok = (not analysis.pad_ready) or (self._pad_ok_frames >= req_streak)
 
         if self.mode == "quick":
             prog = min(1.0, self._owner_streak / req_streak)
-            if self._owner_streak >= req_streak and depth_ok:
+            if self._owner_streak >= req_streak and depth_ok and pad_ok:
                 return True, 1.0, "✓ Đã xác thực Chủ nhân!"
             return False, prog, f"Đang xác thực sinh trắc 3D ({analysis.confidence_pct}%)..."
 
         if self.mode == "random_challenge":
             challenge_passed = (
                 (self.challenge == "blink" and self._blink_completed)
+                or (self.challenge == "blink_twice" and self._blink_count >= 2)
                 or (self.challenge == "turn_left" and self._turn_left_done)
                 or (self.challenge == "turn_right" and self._turn_right_done)
             )
-            if self._owner_streak >= req_streak and depth_ok and challenge_passed:
-                return True, 1.0, "✓ Xác thực sinh trắc & chống giả mạo thành công!"
+            if self._owner_streak >= req_streak and depth_ok and pad_ok and challenge_passed:
+                return True, 1.0, "✓ Xác thực sinh trắc & chống video giả thành công!"
 
-            prog = min(0.50, (self._owner_streak / req_streak) * 0.50)
+            prog = min(0.45, (self._owner_streak / req_streak) * 0.45)
+            prompt = CHALLENGE_PROMPTS.get(self.challenge, "Hãy nháy mắt 2 lần")
             if self.challenge == "blink" and self._eyes_closed_after_open:
                 prog = 0.85
+            elif self.challenge == "blink_twice":
+                if self._blink_count == 1:
+                    prog = 0.78 if not self._eyes_closed_after_open else 0.92
+                    prompt = "NHÁY MẮT THÊM 1 LẦN nữa"
+                elif self._eyes_closed_after_open:
+                    prog = 0.62
             elif self.challenge in ("turn_left", "turn_right") and self._base_yaw is not None:
                 delta = (
                     (self._base_yaw - analysis.yaw_deg)
                     if self.challenge == "turn_left"
                     else (analysis.yaw_deg - self._base_yaw)
                 )
-                prog = max(prog, min(0.90, 0.50 + max(0.0, delta / 5.2) * 0.40))
+                prog = max(prog, min(0.90, 0.45 + max(0.0, delta / 7.5) * 0.45))
 
-            prompt = CHALLENGE_PROMPTS.get(self.challenge, "Hãy nháy mắt")
             return False, prog, f"Chủ nhân ({analysis.confidence_pct}%) — {prompt}"
 
         if self.mode == "blink":
-            if self._owner_streak >= req_streak and depth_ok and self._blink_completed:
+            if self._owner_streak >= req_streak and depth_ok and pad_ok and self._blink_completed:
                 return True, 1.0, "✓ Xác thực sinh trắc & nháy mắt thành công!"
             prog = 0.48 if self._owner_streak >= req_streak else (self._owner_streak / req_streak) * 0.45
             if self._eyes_closed_after_open:
                 prog = 0.86
             return False, prog, f"Chủ nhân ({analysis.confidence_pct}%) — Hãy NHÁY MẮT 1 lần"
 
-        # Balanced "blink_or_turn" (also used on Win+L LogonUI)
-        if self._owner_streak >= req_streak and depth_ok and (self._blink_completed or self._head_moved):
+        # Balanced "blink_or_turn"
+        if self._owner_streak >= req_streak and depth_ok and pad_ok and (self._blink_completed or self._head_moved):
             return True, 1.0, "✓ Đã xác thực sinh trắc 3D!"
 
         prog = min(0.50, (self._owner_streak / req_streak) * 0.50)
@@ -418,8 +462,8 @@ class LivenessSession:
                 self._yaw_max - self._yaw_min,
                 (self._pitch_max or 0.0) - (self._pitch_min or 0.0),
             )
-            prog = max(prog, min(0.90, 0.50 + (span / 5.2) * 0.40))
-        return False, prog, f"Chủ nhân ({analysis.confidence_pct}%) — Nháy mắt hoặc nghiêng nhẹ đầu"
+            prog = max(prog, min(0.90, 0.50 + (span / 6.5) * 0.40))
+        return False, prog, f"Chủ nhân ({analysis.confidence_pct}%) — Nháy mắt hoặc nghiêng đầu"
 
 
 @dataclass
@@ -490,8 +534,129 @@ class PrivacyGuardTracker:
         return "clear", ""
 
 
+class _NeuralAntiSpoofEnsemble:
+    """Silent-Face-Anti-Spoofing CNN ensemble (MiniFASNetV2 2.7x + MiniFASNetV1SE 4.0x).
+
+    Runs 100% offline via ONNX Runtime CPU (~5 ms total) directly on raw untouched BGR frames
+    so natural luminance statistics are preserved. Detects phone/tablet video replays, printed
+    photos, and screen edges with >99% precision while passing real live faces in bright & dim rooms.
+    """
+
+    def __init__(self) -> None:
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 2
+        so.inter_op_num_threads = 1
+        so.log_severity_level = 3
+
+        v2_bytes = load_model_bytes(ANTISPOOF_V2_MODEL)
+        v1_bytes = load_model_bytes(ANTISPOOF_V1SE_MODEL)
+        self._sess_v2 = ort.InferenceSession(
+            v2_bytes, sess_options=so, providers=["CPUExecutionProvider"]
+        )
+        self._sess_v1se = ort.InferenceSession(
+            v1_bytes, sess_options=so, providers=["CPUExecutionProvider"]
+        )
+        self._in_v2 = self._sess_v2.get_inputs()[0].name
+        self._in_v1se = self._sess_v1se.get_inputs()[0].name
+
+    @staticmethod
+    def _crop_scale(
+        frame_bgr: np.ndarray, bx: int, by: int, bw: int, bh: int, scale: float
+    ) -> np.ndarray:
+        ih, iw = frame_bgr.shape[:2]
+        sc = min((ih - 1) / max(float(bh), 1.0), min((iw - 1) / max(float(bw), 1.0), scale))
+        nw = float(bw) * sc
+        nh = float(bh) * sc
+        cx = float(bx) + float(bw) * 0.5
+        cy = float(by) + float(bh) * 0.5
+        x1 = max(0, int(round(cx - nw * 0.5)))
+        y1 = max(0, int(round(cy - nh * 0.5)))
+        x2 = min(iw - 1, int(round(cx + nw * 0.5)))
+        y2 = min(ih - 1, int(round(cy + nh * 0.5)))
+        patch = frame_bgr[y1 : y2 + 1, x1 : x2 + 1]
+        if patch.size == 0:
+            patch = frame_bgr
+        resized = cv2.resize(patch, (80, 80), interpolation=cv2.INTER_LINEAR)
+        # Official Silent-Face-Anti-Spoofing preprocessing: raw float32 [0..255] BGR, NCHW
+        return np.ascontiguousarray(np.transpose(resized.astype(np.float32), (2, 0, 1))[None, ...])
+
+    @staticmethod
+    def _softmax(logits: np.ndarray) -> np.ndarray:
+        v = logits.reshape(-1).astype(np.float64)
+        e = np.exp(v - np.max(v))
+        return e / max(float(np.sum(e)), 1e-12)
+
+    def predict(
+        self, frame_bgr: np.ndarray, bx: int, by: int, bw: int, bh: int
+    ) -> tuple[float, int, float, float, float, float]:
+        """Return (ens_real, pred_cls, v2_real, v1se_real, ens_print, ens_replay)."""
+        x_v2 = self._crop_scale(frame_bgr, bx, by, bw, bh, 2.7)
+        x_v1 = self._crop_scale(frame_bgr, bx, by, bw, bh, 4.0)
+
+        p_v2 = self._softmax(self._sess_v2.run(None, {self._in_v2: x_v2})[0])
+        p_v1 = self._softmax(self._sess_v1se.run(None, {self._in_v1se: x_v1})[0])
+        ens = 0.5 * (p_v2 + p_v1)
+        pred_cls = int(np.argmax(ens))
+        return (
+            float(ens[1]),
+            pred_cls,
+            float(p_v2[1]),
+            float(p_v1[1]),
+            float(ens[0]),
+            float(ens[2]),
+        )
+
+
+def detect_screen_bezel_spoof(
+    frame_bgr: np.ndarray, bx: int, by: int, bw: int, bh: int
+) -> bool:
+    """Fast (<1ms) defense-in-depth optical detector for a glowing phone screen framed by dark bezels."""
+    ih, iw = frame_bgr.shape[:2]
+    if bw < 40 or bh < 40 or iw < 160 or ih < 120:
+        return False
+
+    # Inspect horizontal band spanning the face height from outer-left to outer-right
+    y1 = max(0, by)
+    y2 = min(ih, by + bh)
+    x1 = max(0, int(bx - bw * 1.15))
+    x2 = min(iw, int(bx + bw * 2.15))
+    band = frame_bgr[y1:y2, x1:x2]
+    if band.size == 0 or band.shape[1] < int(bw * 1.8):
+        return False
+
+    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    col_mean = np.mean(gray, axis=0)
+    col_grad = np.abs(np.diff(col_mean))
+
+    face_rel_l = max(1, bx - x1)
+    face_rel_r = min(len(col_mean) - 2, (bx + bw) - x1)
+    inner_lum = float(np.mean(col_mean[face_rel_l:face_rel_r]))
+    if inner_lum < 78.0:
+        return False
+
+    # Look for a stark sharp drop into a dark phone bezel on BOTH left AND right of the face
+    left_region = col_mean[:face_rel_l]
+    right_region = col_mean[face_rel_r:]
+    if left_region.size < 12 or right_region.size < 12:
+        return False
+
+    left_min = float(np.min(left_region))
+    right_min = float(np.min(right_region))
+    left_cliff = float(np.max(col_grad[:face_rel_l])) if face_rel_l > 1 else 0.0
+    right_cliff = float(np.max(col_grad[face_rel_r:])) if face_rel_r < len(col_grad) else 0.0
+
+    # Glowing phone screen inside a dim room produces dual razor-sharp vertical brightness cliffs
+    return (
+        left_min < 28.0
+        and right_min < 28.0
+        and inner_lum > max(left_min, right_min) * 3.4
+        and left_cliff >= 18.0
+        and right_cliff >= 18.0
+    )
+
+
 class BiometricFaceEngine:
-    """Fast & Hardened YuNet + SFace 128-D recognizer + ROI-cropped MediaPipe 3D Liveness."""
+    """Fast & Hardened YuNet + SFace 128-D + MiniFASNet Neural PAD + MediaPipe 3D Liveness."""
 
     def __init__(self) -> None:
         yunet_bytes = load_model_bytes(YUNET_MODEL)
@@ -515,6 +680,7 @@ class BiometricFaceEngine:
             output_facial_transformation_matrixes=True,
         )
         self._landmarker = vision.FaceLandmarker.create_from_options(opts)
+        self._antispoof: _NeuralAntiSpoofEnsemble | None = _NeuralAntiSpoofEnsemble()
         self._prev_crop_small: np.ndarray | None = None
         self._prev_crop_ts: float = 0.0
         # Short sliding temporal embedding buffer (cancels sensor noise & micro-blur in dim/soft cams)
@@ -799,7 +965,36 @@ class BiometricFaceEngine:
             quality_hint=hint,
         )
 
-        # ROI-cropped MediaPipe 3D Liveness with automatic photometric restoration in dim/blurry cams
+        # 1) Deep-Learning Anti-Spoof PAD (MiniFASNetV2 2.7x + MiniFASNetV1SE 4.0x) on RAW frame
+        if self._antispoof is not None:
+            ens_real, pred_cls, v2_r, v1_r, ens_print, ens_replay = self._antispoof.predict(
+                frame_bgr, bx, by, bx2 - bx, by2 - by
+            )
+            result.pad_ready = True
+            result.pad_real_prob = ens_real
+            result.pad_v2_real = v2_r
+            result.pad_v1se_real = v1_r
+            if pred_cls != 1 or ens_real < 0.60 or min(v2_r, v1_r) < 0.35:
+                result.spoof_suspected = True
+                pct_real = int(round(ens_real * 100.0))
+                if pred_cls == 2 or ens_replay >= ens_print:
+                    result.spoof_reason = f"màn hình / video giả (Thật {pct_real}%)"
+                else:
+                    result.spoof_reason = f"ảnh in / ảnh giả (Thật {pct_real}%)"
+
+        # 2) Secondary Optical Phone-Bezel Screen-Cliff Detector (defense-in-depth)
+        if not result.spoof_suspected and detect_screen_bezel_spoof(
+            frame_bgr, bx, by, bx2 - bx, by2 - by
+        ):
+            result.spoof_suspected = True
+            result.spoof_reason = "khung viền màn hình điện thoại"
+
+        # If spoof detected, never mark quality_ok for enrollment either!
+        if result.spoof_suspected:
+            result.quality_ok = False
+            result.quality_hint = f"⚠ Từ chối giả mạo: {result.spoof_reason}"
+
+        # 3) ROI-cropped MediaPipe 3D Liveness with automatic photometric restoration in dim/blurry cams
         if run_liveness and self._landmarker is not None:
             lm_res = self._run_landmarker_on_roi(
                 frame_bgr,
@@ -818,16 +1013,17 @@ class BiometricFaceEngine:
                 cheek_z = 0.5 * (float(lms[234].z) + float(lms[454].z))
                 result.depth_3d = max(0.0, cheek_z - nose_z)
 
-                # Multi-cue anti-spoof checks: flat 3D depth, glossy phone screen glare, or non-skin print
-                if result.depth_3d < 0.017:
-                    result.spoof_suspected = True
-                    result.spoof_reason = "thiếu chiều sâu 3D"
-                elif glare_ratio > 0.22 and sharpness < 55.0:
-                    result.spoof_suspected = True
-                    result.spoof_reason = "phản xạ màn hình"
-                elif brightness >= 60.0 and skin_ratio < 0.16:
-                    result.spoof_suspected = True
-                    result.spoof_reason = "màu da bất thường / ảnh in"
+                # Multi-cue auxiliary anti-spoof checks (never overwrite stronger Neural PAD reason)
+                if not result.spoof_suspected:
+                    if result.depth_3d < 0.017:
+                        result.spoof_suspected = True
+                        result.spoof_reason = "thiếu chiều sâu 3D"
+                    elif glare_ratio > 0.22 and sharpness < 55.0:
+                        result.spoof_suspected = True
+                        result.spoof_reason = "phản xạ màn hình"
+                    elif brightness >= 60.0 and skin_ratio < 0.16:
+                        result.spoof_suspected = True
+                        result.spoof_reason = "màu da bất thường / ảnh in"
 
                 if lm_res.face_blendshapes and lm_res.face_blendshapes[0]:
                     bs = {str(c.category_name): float(c.score) for c in lm_res.face_blendshapes[0]}

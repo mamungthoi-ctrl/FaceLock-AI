@@ -441,11 +441,13 @@ class FaceLockWorker(QThread):
                     if analysis.face_found and analysis.is_owner and prog > 0.3:
                         self._scan_deadline = max(self._scan_deadline, now + 3.5)
 
-                    if analysis.face_found and not analysis.is_owner:
+                    if analysis.face_found and (not analysis.is_owner or analysis.spoof_suspected):
                         if self._stranger_start_ts is None:
                             self._stranger_start_ts = now
-                        elif now - self._stranger_start_ts >= 2.0:
-                            self._save_intruder_snapshot(pkt.frame_bgr, analysis)
+                        else:
+                            wait_sec = 0.55 if analysis.spoof_suspected else 2.0
+                            if now - self._stranger_start_ts >= wait_sec:
+                                self._save_intruder_snapshot(pkt.frame_bgr, analysis)
                     else:
                         self._stranger_start_ts = None
 

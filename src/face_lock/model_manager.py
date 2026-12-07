@@ -11,6 +11,8 @@ from .paths import app_root, data_root, is_frozen
 YUNET_MODEL = "face_detection_yunet_2023mar.onnx"
 SFACE_MODEL = "face_recognition_sface_2021dec.onnx"
 FACE_LANDMARKER_MODEL = "face_landmarker.task"
+ANTISPOOF_V2_MODEL = "MiniFASNetV2.onnx"
+ANTISPOOF_V1SE_MODEL = "MiniFASNetV1SE.onnx"
 
 MODEL_URLS: dict[str, tuple[str, int]] = {
     YUNET_MODEL: (
@@ -26,6 +28,14 @@ MODEL_URLS: dict[str, tuple[str, int]] = {
     FACE_LANDMARKER_MODEL: (
         "https://storage.googleapis.com/mediapipe-models/"
         "face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
+        1_000_000,
+    ),
+    ANTISPOOF_V2_MODEL: (
+        "https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx",
+        1_000_000,
+    ),
+    ANTISPOOF_V1SE_MODEL: (
+        "https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV1SE.onnx",
         1_000_000,
     ),
 }
@@ -85,11 +95,13 @@ def ensure_model(
 
 def ensure_all_models(
     progress_cb: Callable[[str, float], None] | None = None,
-) -> tuple[Path, Path, Path]:
+) -> tuple[Path, Path, Path, Path, Path]:
     return (
         ensure_model(YUNET_MODEL, progress_cb=progress_cb),
         ensure_model(SFACE_MODEL, progress_cb=progress_cb),
         ensure_model(FACE_LANDMARKER_MODEL, progress_cb=progress_cb),
+        ensure_model(ANTISPOOF_V2_MODEL, progress_cb=progress_cb),
+        ensure_model(ANTISPOOF_V1SE_MODEL, progress_cb=progress_cb),
     )
 
 

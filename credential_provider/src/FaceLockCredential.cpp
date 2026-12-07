@@ -4,11 +4,34 @@
 #include "helpers.h"
 #include "pipe_client.h"
 
+#include <bcrypt.h>
 #include <propkey.h>
 #include <shlwapi.h>
 #include <strsafe.h>
 
 namespace facelock {
+
+namespace {
+
+struct ActiveChallengeSpec {
+    const char* id;
+    const wchar_t* prompt;
+};
+
+ActiveChallengeSpec PickRandomWinLogonChallenge() {
+    static constexpr ActiveChallengeSpec kChallenges[] = {
+        {"turn_left",   L"FaceLock AI: Nhìn camera & XOAY RÕ MẶT SANG TRÁI..."},
+        {"turn_right",  L"FaceLock AI: Nhìn camera & XOAY RÕ MẶT SANG PHẢI..."},
+        {"blink_twice", L"FaceLock AI: Nhìn camera & NHÁY MẮT 2 LẦN..."},
+    };
+    BYTE rnd = 0;
+    if (BCryptGenRandom(nullptr, &rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        rnd = static_cast<BYTE>(GetTickCount64() & 0xFF);
+    }
+    return kChallenges[rnd % (sizeof(kChallenges) / sizeof(kChallenges[0]))];
+}
+
+}  // namespace
 
 FaceLockCredential::FaceLockCredential() {
     DllAddRef();
@@ -115,9 +138,10 @@ void FaceLockCredential::StartScanThread() {
     _scanThread = std::thread([this]() {
         while (!_scanCancelled.load() && _selected.load()) {
             _manualWakeRequested.store(false);
-            UpdateStatusText(L"Đang bật cảm biến FaceLock AI — Hãy nhìn camera & nháy mắt...");
+            const ActiveChallengeSpec ch = PickRandomWinLogonChallenge();
+            UpdateStatusText(ch.prompt);
 
-            FaceScanResult res = RequestFaceScan(_userSid, _username, 10);
+            FaceScanResult res = RequestFaceScan(_userSid, _username, 12, ch.id);
             if (_scanCancelled.load()) {
                 break;
             }

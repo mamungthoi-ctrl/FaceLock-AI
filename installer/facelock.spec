@@ -18,9 +18,12 @@ ROOT = Path(SPECPATH).resolve().parent
 SRC = ROOT / "src"
 ICON_FILE = str(Path(SPECPATH) / "facelock.ico")
 
-mp_datas = collect_data_files("mediapipe")
-mp_bins = collect_dynamic_libs("mediapipe")
-mp_hidden = [m for m in collect_submodules("mediapipe.tasks") if ".test." not in m and not m.endswith(".test")]
+mp_datas = collect_data_files("mediapipe") + collect_data_files("onnxruntime")
+mp_bins = collect_dynamic_libs("mediapipe") + collect_dynamic_libs("onnxruntime")
+mp_hidden = (
+    [m for m in collect_submodules("mediapipe.tasks") if ".test." not in m and not m.endswith(".test")]
+    + ["onnxruntime", "onnxruntime.capi._pybind_state"]
+)
 
 # Explicitly exclude ONLY heavy unused third-party / Qt modules (never strip stdlib!)
 EXCLUDES = [
@@ -171,6 +174,14 @@ EXTRA_ASSETS = [
     ),
     (
         str(ROOT / "models" / "face_landmarker.task"),
+        "models",
+    ),
+    (
+        str(ROOT / "models" / "MiniFASNetV2.onnx"),
+        "models",
+    ),
+    (
+        str(ROOT / "models" / "MiniFASNetV1SE.onnx"),
         "models",
     ),
     (

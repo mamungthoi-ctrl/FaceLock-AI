@@ -148,27 +148,31 @@ class LiveFacePreview(QWidget):
         if a.face_found:
             bx, by, bw, bh = a.bbox
             fr = QRectF(ox + bx * scale, oy + by * scale, bw * scale, bh * scale)
-            if a.is_owner:
+            if a.spoof_suspected:
+                col = QColor("#FF453A")
+                tag = f"⚠ TỪ CHỐI GIẢ MẠO • {a.spoof_reason or 'Màn hình / Video'}"
+            elif a.is_owner:
                 col = QColor("#10B981")
                 tag = f"✓ CHỦ NHÂN • {a.confidence_pct}% (sim {a.similarity:.2f})"
             else:
                 col = QColor("#EF4444")
                 tag = f"⚠ NGƯỜI LẠ • {a.confidence_pct}% (sim {a.similarity:.2f})"
 
-            p.setPen(QPen(col, 2.5))
+            p.setPen(QPen(col, 2.8 if a.spoof_suspected else 2.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(fr, 10, 10)
 
             p.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
-            tw = p.fontMetrics().horizontalAdvance(tag) + 20
-            tag_rect = QRectF(fr.left(), max(oy + 8, fr.top() - 32), tw, 26)
+            tw = min(dw - 20.0, p.fontMetrics().horizontalAdvance(tag) + 20)
+            tag_x = max(ox + 8.0, min(ox + dw - tw - 8.0, fr.left()))
+            tag_rect = QRectF(tag_x, max(oy + 8, fr.top() - 32), tw, 26)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(col.red(), col.green(), col.blue(), 220))
+            p.setBrush(QColor(col.red(), col.green(), col.blue(), 228))
             p.drawRoundedRect(tag_rect, 8, 8)
             p.setPen(QColor("#FFFFFF"))
             p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag)
 
-            if a.liveness_ready:
+            if a.liveness_ready or a.pad_ready:
                 modes: list[str] = []
                 if a.low_light_enhanced:
                     modes.append("Bù sáng")
@@ -177,16 +181,17 @@ class LiveFacePreview(QWidget):
                 if a.temporal_fused:
                     modes.append("Đa khung")
                 mode_sfx = f"  •  AI: {'+'.join(modes)}" if modes else ""
+                pad_txt = f"AI Thật: {int(round(a.pad_real_prob * 100))}%  •  " if a.pad_ready else ""
                 live_txt = (
-                    f"3D: {a.depth_3d:.3f}  •  Mắt: {a.blink_score:.2f}  •  "
+                    f"{pad_txt}Mắt: {a.blink_score:.2f}  •  "
                     f"Sáng: {a.brightness:.0f}  •  Nét: {a.sharpness:.0f}{mode_sfx}"
                 )
                 p.setFont(QFont("Segoe UI", 9))
                 lw = min(dw - 24.0, p.fontMetrics().horizontalAdvance(live_txt) + 22)
                 lr = QRectF(ox + 12, oy + dh - 36, lw, 26)
-                p.setBrush(QColor(15, 23, 42, 200))
+                p.setBrush(QColor(127, 29, 29, 215) if a.spoof_suspected else QColor(15, 23, 42, 200))
                 p.drawRoundedRect(lr, 8, 8)
-                p.setPen(QColor("#CBD5E1"))
+                p.setPen(QColor("#FEE2E2") if a.spoof_suspected else QColor("#CBD5E1"))
                 p.drawText(lr, Qt.AlignmentFlag.AlignCenter, live_txt)
 
         if self._error:
@@ -431,10 +436,10 @@ class MainWindow(QMainWindow):
         left_lay.addWidget(self._build_status_card())
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_system_tab(), "⚡ FaceID & Hệ thống")
-        self.tabs.addTab(self._build_winlogon_tab(), "🪟 Màn hình khóa gốc (Win+L)")
+        self.tabs.addTab(self._build_system_tab(), "⚡ Hệ thống")
+        self.tabs.addTab(self._build_winlogon_tab(), "🪟 Win+L")
         self.tabs.addTab(self._build_security_tab(), "🛡 Bảo mật 3D")
-        self.tabs.addTab(self._build_intruder_tab(), "📸 Kẻ lạ & Nhật ký")
+        self.tabs.addTab(self._build_intruder_tab(), "📸 Nhật ký")
 
         splitter.addWidget(left)
         splitter.addWidget(self.tabs)
@@ -836,18 +841,18 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(g_pg)
 
-        # Group 3: Cryptographic & Anti-Tamper Hardening Status (v1.2)
-        g_hard = QGroupBox("🔐 Gia cố Bảo mật Cấp Hệ thống (v1.2)")
+        # Group 3: Cryptographic & Anti-Replay Hardening Status (v1.3)
+        g_hard = QGroupBox("🔐 Gia cố Bảo mật & Chống Video Giả (v1.3)")
         v_hard = QVBoxLayout(g_hard)
         v_hard.setSpacing(6)
         self.lbl_seal_status = QLabel("—")
         self.lbl_seal_status.setWordWrap(True)
         v_hard.addWidget(self.lbl_seal_status)
         lbl_layers = QLabel(
-            "• Con dấu toàn vẹn HMAC-SHA256 + DPAPI chống chỉnh sửa trộm file cấu hình.\n"
-            "• Xác minh Named Pipe chỉ chấp nhận dịch vụ NT AUTHORITY\\SYSTEM + Nonce 128-bit chống phát lại.\n"
-            "• Tự động khóa tạm 15s sau 3 lần sai, 120s sau 5 lần sai Win+L & chụp ảnh kẻ đột nhập.\n"
-            "• Chống giả mạo đa tầng: chiều sâu 3D, màu da YCrCb, chống khung hình đóng băng & phản xạ màn hình."
+            "• AI Chống Giả Mạo Neural PAD (MiniFASNetV2 2.7× + MiniFASNetV1SE 4.0×): chặn trực tiếp video/ảnh điện thoại & ảnh in 100% offline.\n"
+            "• Thử thách chủ động ngẫu nhiên mật mã trên CẢ App lẫn Win+L (Xoay Trái / Xoay Phải / Nháy mắt 2 lần) + phát hiện khung viền màn hình.\n"
+            "• Con dấu toàn vẹn HMAC-SHA256 + DPAPI + Named Pipe NT AUTHORITY\\SYSTEM + Nonce 128-bit chống phát lại.\n"
+            "• Chặn ngay kẻ giả mạo trên Win+L, chụp ảnh bằng chứng và khóa tạm chống dò (15s / 120s)."
         )
         lbl_layers.setWordWrap(True)
         lbl_layers.setObjectName("MutedLabel")

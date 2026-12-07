@@ -226,7 +226,8 @@ PipeStatus TransactPipeJson(const std::string& reqJson, std::string& outRespJson
 FaceScanResult RequestFaceScan(
     const std::wstring& userSid,
     const std::wstring& username,
-    int timeoutSeconds
+    int timeoutSeconds,
+    const std::string& challenge
 ) {
     FaceScanResult res;
     const std::string nonce = GenerateRandomNonceHex();
@@ -235,7 +236,11 @@ FaceScanResult RequestFaceScan(
     oss << "{\"cmd\":\"scan\",\"sid\":\"" << EscapeJson(WideToUtf8(userSid))
         << "\",\"username\":\"" << EscapeJson(WideToUtf8(username))
         << "\",\"timeout\":" << timeoutSeconds
-        << ",\"nonce\":\"" << nonce << "\"}";
+        << ",\"nonce\":\"" << nonce << "\"";
+    if (!challenge.empty()) {
+        oss << ",\"challenge\":\"" << EscapeJson(challenge) << "\"";
+    }
+    oss << "}";
 
     std::string resp;
     PipeStatus st = TransactPipeJson(oss.str(), resp, 1500);

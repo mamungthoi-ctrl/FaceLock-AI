@@ -33,6 +33,7 @@ from face_lock.face_engine import (
     LivenessSession,
     PrivacyGuardAnalysis,
     PrivacyGuardTracker,
+    detect_screen_bezel_spoof,
     enhance_face_crop,
     enhance_low_light_frame,
     match_owner_embedding,
@@ -730,3 +731,75 @@ def test_low_light_config_default_preserves_integrity_seal(tmp_path: Path) -> No
     loaded.low_light_boost = False
     ok2, status2 = verify_config_integrity(loaded, key=key, vault_dir=vdir)
     assert ok2 is True and status2 == "valid"
+
+
+def test_neural_pad_zero_tolerance_and_blink_twice_challenge() -> None:
+    # 1) Phone video playing owner's face (100% match + blinking!) MUST BE REJECTED IMMEDIATELY if PAD < 0.60
+    sess = LivenessSession("blink_or_turn")
+    for b in (0.10, 0.72, 0.12, 0.75, 0.10):
+        unlocked, prog, msg = sess.update(
+            FaceAnalysis(
+                face_found=True,
+                num_faces=1,
+                is_owner=True,
+                confidence_pct=100,
+                similarity=0.77,
+                liveness_ready=True,
+                blink_score=b,
+                depth_3d=0.237,  # monocular 3D hallucinated on flat phone screen!
+                pad_ready=True,
+                pad_real_prob=0.0001,
+                spoof_suspected=True,
+                spoof_reason="màn hình / video giả (Thật 0%)",
+            )
+        )
+        assert unlocked is False
+        assert prog == 0.0
+        assert "Từ chối" in msg
+
+    # 2) Active blink_twice challenge: 1 casual blink MUST NOT unlock; 2 distinct blinks + real PAD -> unlocks!
+    sess2 = LivenessSession("random_challenge", fixed_challenge="blink_twice")
+    one_blink = (0.12, 0.65, 0.14, 0.12)
+    for b in one_blink:
+        unlocked, _, _ = sess2.update(
+            FaceAnalysis(
+                face_found=True,
+                num_faces=1,
+                is_owner=True,
+                confidence_pct=94,
+                liveness_ready=True,
+                blink_score=b,
+                depth_3d=0.05,
+                pad_ready=True,
+                pad_real_prob=0.95,
+            )
+        )
+        assert unlocked is False
+    assert sess2.blink_count == 1
+
+    # Second distinct blink -> unlocks cleanly!
+    unlocked2 = False
+    for b in (0.68, 0.12):
+        unlocked2, _, _ = sess2.update(
+            FaceAnalysis(
+                face_found=True,
+                num_faces=1,
+                is_owner=True,
+                confidence_pct=95,
+                liveness_ready=True,
+                blink_score=b,
+                depth_3d=0.05,
+                pad_ready=True,
+                pad_real_prob=0.96,
+            )
+        )
+    assert unlocked2 is True
+    assert sess2.blink_count == 2
+
+    # 3) Optical screen bezel detector flags glowing screen in dark room, ignores normal lighting
+    phone_scene = np.full((300, 400, 3), 10, dtype=np.uint8)
+    phone_scene[40:260, 120:280] = 185  # stark glowing phone rectangle
+    assert detect_screen_bezel_spoof(phone_scene, 145, 70, 110, 140) is True
+
+    natural_scene = np.full((300, 400, 3), 130, dtype=np.uint8)
+    assert detect_screen_bezel_spoof(natural_scene, 145, 70, 110, 140) is False

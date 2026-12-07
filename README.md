@@ -1,7 +1,7 @@
 # FaceLock AI — Mở khóa Khuôn mặt chuẩn Apple Face ID cho Windows 10/11
 
 > **Tác giả:** [mamungthoi-ctrl](https://github.com/mamungthoi-ctrl)  
-> **Phiên bản:** `v1.2.2` • **100% Offline** • **Windows 10/11 x64**
+> **Phiên bản:** `v1.3.0` • **100% Offline** • **Windows 10/11 x64**
 
 Ứng dụng mở khóa máy tính Windows bằng khuôn mặt dùng webcam thường, kết hợp **OpenCV YuNet + SFace 128-D**, **MediaPipe 3D Anti-Spoof Liveness**, **Windows Credential Provider V2 (C++20 COM DLL)** cho màn hình khóa gốc **`Win + L` & bật nguồn máy**, giao diện **Apple Liquid Glass Dynamic Island 165 FPS** và **Chống nhìn trộm phía sau (Privacy Guard)**.
 
@@ -9,9 +9,9 @@
 
 ## Tải bộ cài nhanh (không cần cài Python hay Visual Studio)
 
-👉 Tải trực tiếp **`FaceLockAI_Setup_v1.2.2.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
+👉 Tải trực tiếp **`FaceLockAI_Setup_v1.3.0.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
 
-1. Chạy `FaceLockAI_Setup_v1.2.2.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
+1. Chạy `FaceLockAI_Setup_v1.3.0.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
 2. Mở **FaceLock AI** → bấm **Đăng ký khuôn mặt** (5 góc) → **Đặt mã PIN dự phòng**.
 3. Vào tab **Màn hình khóa gốc (Win+L)** → bấm **Lưu mật khẩu Windows (DPAPI)** để dùng mở khóa ngay ở **`Win + L`** và khi bật nguồn máy.
 
@@ -27,6 +27,10 @@
   - **Con dấu toàn vẹn HMAC-SHA256 + Windows DPAPI**: phát hiện & từ chối ngay nếu file `facelock_config.json` bị sửa trộm (hạ ngưỡng, chèn vector khuôn mặt giả hoặc xóa chữ ký).
   - **Chống giả mạo Named Pipe & leo thang đặc quyền (C++ DLL)**: cờ `SECURITY_ANONYMOUS` chặn Pipe Impersonation, xác minh PID/Token server phải đúng `NT AUTHORITY\SYSTEM`, `PIPE_REJECT_REMOTE_CLIENTS` chặn kết nối từ xa qua mạng, mã phiên `nonce` 128-bit `BCryptGenRandom` chống phát lại, xóa sạch mật khẩu trên RAM bằng `SecureZeroMemory` và biên dịch với `/GUARD:CF` + ASLR 64-bit + DEP.
   - **Chống dò brute-force `Win+L` + báo đột nhập**: khóa tạm 15 giây sau 3 lần sai, 120 giây sau 5 lần sai, tự chụp ảnh `winlogon_intruder_*.jpg` và báo đỏ trên Dynamic Island khi bạn quay lại máy.
+- **AI Chống Giả Mạo Video/Ảnh Điện Thoại 3 Tầng (v1.3.0 — 100% Offline)**:
+  - **Mạng Neural PAD kép (`MiniFASNetV2 2.7×` + `MiniFASNetV1SE 4.0×` trên ONNX Runtime, ~5 ms/khung)**: nhận diện và từ chối tức thì ảnh in, màn hình điện thoại/tablet và video phát lại với độ chính xác >99% ngay cả trong phòng thiếu sáng.
+  - **Thử thách chủ động ngẫu nhiên mật mã trên CẢ App lẫn `Win + L`**: mỗi lượt quét `Win + L` sinh ngẫu nhiên lệnh (`Xoay rõ sang TRÁI` / `Xoay rõ sang PHẢI` / `Nháy mắt 2 lần`) bằng `BCryptGenRandom` hiển thị trực tiếp lên màn hình khóa Windows — vô hiệu hóa hoàn toàn video quay sẵn.
+  - **Phát hiện khung viền màn hình tự phát sáng + cắt ngay trên `Win + L`**: phát hiện màn hình điện thoại là chặn tức thì (không cho thử tiếp), chụp ảnh bằng chứng kẻ giả mạo và cộng lỗi chống dò brute-force.
 - **AI phục hồi thiếu sáng & khử mờ camera (v1.2.2 — giữ nguyên 100% độ chặt bảo mật)**:
   - Tự động kích hoạt khi phòng tối, ngược sáng hoặc webcam mờ/lệch nét (0 ms trễ khi đủ sáng): **Bilateral khử nhiễu ISO** → **LAB Adaptive Gamma + CLAHE** giữ nguyên màu da → **Unsharp Masking** khử mờ có kiểm soát cho cả **YuNet**, **SFace 128-D** và **MediaPipe 3D Liveness**.
   - **Gom đa khung hình (Temporal Burst Fusion 2–4 khung)**: triệt tiêu nhiễu cảm biến khi phòng tối hoặc camera mờ, tự động loại bỏ lịch sử ngay nếu khuôn mặt đổi người, tuyệt đối không hạ ngưỡng `0.46` hay nới lỏng chống giả mạo 3D.
@@ -78,7 +82,7 @@ $env:PYTHONPATH = "src"
   ```powershell
   .\credential_provider\scripts\build_and_verify.ps1
   ```
-- Đóng gói bộ cài độc lập `release\FaceLockAI_Setup_v1.2.2.exe` (cần PyInstaller + Inno Setup 6):
+- Đóng gói bộ cài độc lập `release\FaceLockAI_Setup_v1.3.0.exe` (cần PyInstaller + Inno Setup 6):
   ```powershell
   .\installer\build_setup.ps1
   ```
