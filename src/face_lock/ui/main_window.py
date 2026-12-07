@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 
 from .. import __author__, __version__
 from ..auth_service import is_auth_service_reachable
-from ..config import FaceLockConfig, intruder_logs_dir, project_root, save_config
+from ..config import FaceLockConfig, intruder_logs_dir, project_root, save_config, verify_config_integrity
 from ..cred_vault import (
     delete_vault_record,
     get_current_windows_identity,
@@ -212,6 +212,7 @@ class MainWindow(QMainWindow):
         self._preview_on = False
         self._last_system_wake_ts: float = 0.0
         self._ignore_wake_until: float = 0.0
+        self._last_breach_mtime: float = self._latest_winlogon_breach_mtime()
 
         self._icon_idle = create_facelock_icon(camera_active=False)
         self._icon_active = create_facelock_icon(camera_active=True)
@@ -353,6 +354,25 @@ class MainWindow(QMainWindow):
                 300, lambda: self._engage_lock(start_scan=True, source="Màn hình bật sáng")
             )
 
+    def _latest_winlogon_breach_mtime(self) -> float:
+        latest = 0.0
+        try:
+            for fp in intruder_logs_dir().glob("winlogon_intruder_*.jpg"):
+                latest = max(latest, fp.stat().st_mtime)
+        except OSError:
+            pass
+        return latest
+
+    def _check_winlogon_breach_on_return(self) -> bool:
+        newest = self._latest_winlogon_breach_mtime()
+        if newest > self._last_breach_mtime + 0.5:
+            self._last_breach_mtime = newest
+            self._refresh_intruder_list()
+            self._island.show_peeker_alert("Phát hiện kẻ lạ thử mở Win+L", saved_photo=True)
+            self._append_log("⚠ CẢNH BÁO: Có kẻ lạ/ảnh giả đã thử mở khóa Win+L khi bạn vắng mặt — xem tab Nhật ký!")
+            return True
+        return False
+
     def _handle_os_session_unlock(self) -> None:
         now = time.monotonic()
         # Suppress any trailing wake/display-on events for 8s right after Win+L unlock
@@ -362,7 +382,7 @@ class MainWindow(QMainWindow):
         if not self.config.lock_on_session_unlock:
             if self._active_lock_ui.is_locked:
                 self._active_lock_ui.disengage("Đã mở khóa phiên Windows")
-            else:
+            elif not self._check_winlogon_breach_on_return():
                 self._island.flash_unlocked_banner("FaceID ✓  •  Đã mở khóa")
             self._worker.set_mode(self._default_idle_worker_mode())
             self._append_log("🔓 Đã mở khóa Windows — bỏ qua quét lặp.")
@@ -801,6 +821,24 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(g_pg)
 
+        # Group 3: Cryptographic & Anti-Tamper Hardening Status (v1.2)
+        g_hard = QGroupBox("🔐 Gia cố Bảo mật Cấp Hệ thống (v1.2)")
+        v_hard = QVBoxLayout(g_hard)
+        v_hard.setSpacing(6)
+        self.lbl_seal_status = QLabel("—")
+        self.lbl_seal_status.setWordWrap(True)
+        v_hard.addWidget(self.lbl_seal_status)
+        lbl_layers = QLabel(
+            "• Con dấu toàn vẹn HMAC-SHA256 + DPAPI chống chỉnh sửa trộm file cấu hình.\n"
+            "• Xác minh Named Pipe chỉ chấp nhận dịch vụ NT AUTHORITY\\SYSTEM + Nonce 128-bit chống phát lại.\n"
+            "• Tự động khóa tạm 15s sau 3 lần sai, 120s sau 5 lần sai Win+L & chụp ảnh kẻ đột nhập.\n"
+            "• Chống giả mạo đa tầng: chiều sâu 3D, màu da YCrCb, chống khung hình đóng băng & phản xạ màn hình."
+        )
+        lbl_layers.setWordWrap(True)
+        lbl_layers.setObjectName("MutedLabel")
+        v_hard.addWidget(lbl_layers)
+        lay.addWidget(g_hard)
+
         lay.addStretch(1)
         scroll.setWidget(inner)
         return scroll
@@ -934,6 +972,18 @@ class MainWindow(QMainWindow):
             hooks.append("Chống nhìn trộm")
         self.lbl_sys_badge.setText(" + ".join(hooks) if hooks else "Chỉ khóa thủ công")
         self.lbl_sys_badge.setStyleSheet("font-weight: 700; color: #38BDF8;")
+
+        if hasattr(self, "lbl_seal_status"):
+            mac_ok, mac_st = verify_config_integrity(self.config)
+            if mac_ok:
+                self.lbl_seal_status.setText("✓ Con dấu toàn vẹn HMAC-SHA256 + DPAPI: HỢP LỆ (chống sửa trộm cấu hình)")
+                self.lbl_seal_status.setStyleSheet("font-weight: 700; color: #30D158;")
+            elif mac_st == "missing":
+                self.lbl_seal_status.setText("⚡ Chưa đóng dấu toàn vẹn — sẽ tự động ký bảo vệ ngay khi lưu cài đặt")
+                self.lbl_seal_status.setStyleSheet("font-weight: 600; color: #FF9F0A;")
+            else:
+                self.lbl_seal_status.setText("⚠ CẢNH BÁO: Cấu hình bị thay đổi bên ngoài — hãy kiểm tra & lưu lại!")
+                self.lbl_seal_status.setStyleSheet("font-weight: 700; color: #FF453A;")
 
     def _on_camera_power_changed(self, is_on: bool, desc: str) -> None:
         self._island.set_camera_power(is_on)
@@ -1380,7 +1430,11 @@ class MainWindow(QMainWindow):
         self.intruder_list.clear()
         d = intruder_logs_dir()
         files = sorted(
-            [*d.glob("intruder_*.jpg"), *d.glob("peeker_*.jpg")],
+            [
+                *d.glob("intruder_*.jpg"),
+                *d.glob("peeker_*.jpg"),
+                *d.glob("winlogon_intruder_*.jpg"),
+            ],
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )[:50]
@@ -1408,7 +1462,7 @@ class MainWindow(QMainWindow):
         os.startfile(str(intruder_logs_dir()))
 
     def _on_clear_intruders(self) -> None:
-        for pat in ("intruder_*.jpg", "peeker_*.jpg"):
+        for pat in ("intruder_*.jpg", "peeker_*.jpg", "winlogon_intruder_*.jpg"):
             for fp in intruder_logs_dir().glob(pat):
                 fp.unlink(missing_ok=True)
         self._refresh_intruder_list()

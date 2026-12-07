@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .integrity import compute_config_mac, verify_config_mac
 from .paths import app_root, data_root
 from .security import hash_pin, verify_pin
 
@@ -75,6 +76,9 @@ class FaceLockConfig:
     pin_salt: str = ""
     pin_hash: str = ""
 
+    # Hardware-backed DPAPI HMAC-SHA256 seal protecting security-critical fields from tampering
+    integrity_mac: str = ""
+
     @property
     def is_enrolled(self) -> bool:
         return len(self.owner_embeddings) >= 1
@@ -136,10 +140,32 @@ def load_config(path: Path | None = None) -> FaceLockConfig:
     return FaceLockConfig()
 
 
-def save_config(config: FaceLockConfig, path: Path | None = None) -> None:
+def verify_config_integrity(
+    config: FaceLockConfig,
+    *,
+    key: bytes | None = None,
+    vault_dir: Path | None = None,
+) -> tuple[bool, str]:
+    return verify_config_mac(config.to_dict(), key=key, vault_dir=vault_dir)
+
+
+def save_config(
+    config: FaceLockConfig,
+    path: Path | None = None,
+    *,
+    seal_key: bytes | None = None,
+    vault_dir: Path | None = None,
+) -> None:
     target = path or default_config_path()
     target.parent.mkdir(parents=True, exist_ok=True)
+    data = config.to_dict()
+    try:
+        mac = compute_config_mac(data, key=seal_key, vault_dir=vault_dir)
+        config.integrity_mac = mac
+        data["integrity_mac"] = mac
+    except Exception:
+        pass
     target.write_text(
-        json.dumps(config.to_dict(), ensure_ascii=False, indent=2),
+        json.dumps(data, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )

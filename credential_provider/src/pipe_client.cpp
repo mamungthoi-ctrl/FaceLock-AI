@@ -2,12 +2,24 @@
 #include "guid.h"
 #include "helpers.h"
 
+#include <bcrypt.h>
+
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace facelock {
 
 namespace {
+
+constexpr size_t kMaxPipeResponseBytes = 32768;
+
+void SecureWipeAscii(std::string& s) {
+    if (!s.empty()) {
+        SecureZeroMemory(s.data(), s.size());
+        s.clear();
+    }
+}
 
 std::string EscapeJson(const std::string& in) {
     std::string out;
@@ -22,6 +34,74 @@ std::string EscapeJson(const std::string& in) {
         }
     }
     return out;
+}
+
+std::string GenerateRandomNonceHex() {
+    BYTE raw[16]{};
+    NTSTATUS st = BCryptGenRandom(nullptr, raw, sizeof(raw), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (st != 0) {
+        // Fallback entropy if CNG RNG fails (should never happen on Windows 10/11)
+        ULONGLONG t = GetTickCount64();
+        DWORD pid = GetCurrentProcessId();
+        memcpy(raw, &t, sizeof(t));
+        memcpy(raw + 8, &pid, sizeof(pid));
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (BYTE b : raw) {
+        out.push_back(kHex[(b >> 4) & 0x0F]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    SecureZeroMemory(raw, sizeof(raw));
+    return out;
+}
+
+bool VerifyPipeServerIsPrivileged(HANDLE hPipe) {
+    ULONG serverPid = 0;
+    if (!GetNamedPipeServerProcessId(hPipe, &serverPid) || serverPid == 0) {
+        return false;
+    }
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, serverPid);
+    if (!hProc) {
+        return false;
+    }
+
+    HANDLE hTok = nullptr;
+    BOOL okTok = OpenProcessToken(hProc, TOKEN_QUERY, &hTok);
+    CloseHandle(hProc);
+    if (!okTok || !hTok) {
+        return false;
+    }
+
+    bool trusted = false;
+    DWORD needed = 0;
+    GetTokenInformation(hTok, TokenUser, nullptr, 0, &needed);
+    if (needed > 0 && needed < 4096) {
+        std::vector<BYTE> buf(needed);
+        if (GetTokenInformation(hTok, TokenUser, buf.data(), needed, &needed)) {
+            auto* pUser = reinterpret_cast<TOKEN_USER*>(buf.data());
+            if (pUser && pUser->User.Sid && IsWellKnownSid(pUser->User.Sid, WinLocalSystemSid)) {
+                trusted = true;
+            }
+        }
+    }
+
+    // Also allow elevated Built-in Administrators (for admin dev/testing mode)
+    if (!trusted) {
+        BYTE adminSidBuf[SECURITY_MAX_SID_SIZE]{};
+        DWORD cbSid = sizeof(adminSidBuf);
+        if (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminSidBuf, &cbSid)) {
+            BOOL isAdminMember = FALSE;
+            if (CheckTokenMembership(hTok, adminSidBuf, &isAdminMember) && isAdminMember) {
+                trusted = true;
+            }
+        }
+    }
+
+    CloseHandle(hTok);
+    return trusted;
 }
 
 bool ExtractJsonBool(const std::string& json, const std::string& key, bool defVal = false) {
@@ -84,19 +164,33 @@ std::string ExtractJsonString(const std::string& json, const std::string& key) {
     return out;
 }
 
-bool TransactPipeJson(const std::string& reqJson, std::string& outRespJson, DWORD waitMs) {
+enum class PipeStatus {
+    Ok,
+    ConnectFailed,
+    UntrustedServer,
+    IoFailed,
+};
+
+PipeStatus TransactPipeJson(const std::string& reqJson, std::string& outRespJson, DWORD waitMs) {
     WaitNamedPipeW(FACELOCK_PIPE_NAME, waitMs);
+    // SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS strictly prevents pipe impersonation of LogonUI/SYSTEM!
     HANDLE hPipe = CreateFileW(
         FACELOCK_PIPE_NAME,
         GENERIC_READ | GENERIC_WRITE,
         0,
         nullptr,
         OPEN_EXISTING,
-        0,
+        SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
         nullptr
     );
     if (hPipe == INVALID_HANDLE_VALUE) {
-        return false;
+        return PipeStatus::ConnectFailed;
+    }
+
+    // Verify server PID belongs to NT AUTHORITY\SYSTEM (or Built-in Administrators) before sending anything!
+    if (!VerifyPipeServerIsPrivileged(hPipe)) {
+        CloseHandle(hPipe);
+        return PipeStatus::UntrustedServer;
     }
 
     std::string line = reqJson + "\n";
@@ -104,20 +198,27 @@ bool TransactPipeJson(const std::string& reqJson, std::string& outRespJson, DWOR
     BOOL okW = WriteFile(hPipe, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
     if (!okW) {
         CloseHandle(hPipe);
-        return false;
+        return PipeStatus::IoFailed;
     }
 
     outRespJson.clear();
     char buf[4096];
     DWORD read = 0;
     while (ReadFile(hPipe, buf, sizeof(buf), &read, nullptr) && read > 0) {
+        if (outRespJson.size() + read > kMaxPipeResponseBytes) {
+            SecureZeroMemory(buf, sizeof(buf));
+            SecureWipeAscii(outRespJson);
+            CloseHandle(hPipe);
+            return PipeStatus::IoFailed;
+        }
         outRespJson.append(buf, read);
         if (outRespJson.find('\n') != std::string::npos) {
             break;
         }
     }
+    SecureZeroMemory(buf, sizeof(buf));
     CloseHandle(hPipe);
-    return !outRespJson.empty();
+    return outRespJson.empty() ? PipeStatus::IoFailed : PipeStatus::Ok;
 }
 
 }  // namespace
@@ -128,19 +229,30 @@ FaceScanResult RequestFaceScan(
     int timeoutSeconds
 ) {
     FaceScanResult res;
+    const std::string nonce = GenerateRandomNonceHex();
+
     std::ostringstream oss;
     oss << "{\"cmd\":\"scan\",\"sid\":\"" << EscapeJson(WideToUtf8(userSid))
         << "\",\"username\":\"" << EscapeJson(WideToUtf8(username))
-        << "\",\"timeout\":" << timeoutSeconds << "}";
+        << "\",\"timeout\":" << timeoutSeconds
+        << ",\"nonce\":\"" << nonce << "\"}";
 
     std::string resp;
-    if (!TransactPipeJson(oss.str(), resp, 1500)) {
+    PipeStatus st = TransactPipeJson(oss.str(), resp, 1500);
+    if (st == PipeStatus::UntrustedServer) {
+        res.ok = false;
+        res.verified = false;
+        res.reason = L"Cảnh báo bảo mật: Từ chối dịch vụ Named Pipe không phải SYSTEM!";
+        return res;
+    }
+    if (st != PipeStatus::Ok) {
         res.ok = false;
         res.verified = false;
         res.reason = L"Không kết nối được FaceLock Service — Hãy nhập mật khẩu Windows.";
         return res;
     }
 
+    const std::string respNonce = ExtractJsonString(resp, "nonce");
     res.ok = ExtractJsonBool(resp, "ok", false);
     res.verified = ExtractJsonBool(resp, "verified", false);
     res.confidence = ExtractJsonInt(resp, "confidence", 0);
@@ -148,12 +260,22 @@ FaceScanResult RequestFaceScan(
     res.username = Utf8ToWide(ExtractJsonString(resp, "username"));
     res.dpapi_b64 = ExtractJsonString(resp, "dpapi_b64");
     res.reason = Utf8ToWide(ExtractJsonString(resp, "reason"));
+    SecureWipeAscii(resp);
+
+    // Anti-replay cryptographic nonce verification: reject verified responses with mismatched nonce!
+    if (res.verified && respNonce != nonce) {
+        SecureWipeAscii(res.dpapi_b64);
+        res.ok = false;
+        res.verified = false;
+        res.reason = L"Cảnh báo bảo mật: Sai mã phiên chống phát lại (nonce)!";
+    }
     return res;
 }
 
 void RequestCancelFaceScan() {
     std::string ignored;
     TransactPipeJson("{\"cmd\":\"cancel\"}", ignored, 250);
+    SecureWipeAscii(ignored);
 }
 
 }  // namespace facelock

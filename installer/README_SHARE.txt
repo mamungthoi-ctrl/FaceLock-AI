@@ -1,5 +1,5 @@
 ====================================================================
-  FACELOCK AI v1.1 - MO KHOA KHUON MAT CHUAN APPLE FACE ID (165 FPS)
+  FACELOCK AI v1.2 - MO KHOA KHUON MAT CHUAN APPLE FACE ID (165 FPS)
   Tac gia: mamungthoi-ctrl (https://github.com/mamungthoi-ctrl/FaceLock-AI)
 ====================================================================
 

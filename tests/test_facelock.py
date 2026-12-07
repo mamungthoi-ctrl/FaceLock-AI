@@ -12,7 +12,12 @@ import numpy as np
 import pytest
 
 from face_lock.auth_service import FaceLockAuthServer, send_pipe_request
-from face_lock.config import FaceLockConfig, load_config, save_config
+from face_lock.config import (
+    FaceLockConfig,
+    load_config,
+    save_config,
+    verify_config_integrity,
+)
 from face_lock.cred_vault import (
     delete_vault_record,
     dpapi_protect,
@@ -323,6 +328,78 @@ def test_privacy_guard_anti_passerby_and_peeker_lifecycle() -> None:
     assert tracker.is_alert_active is False
 
 
+def test_config_hmac_dpapi_integrity_blocks_tampering_and_mac_strip(tmp_path: Path) -> None:
+    cfg = FaceLockConfig()
+    cfg.set_pin("24680")
+    rng = np.random.default_rng(11)
+    cfg.set_owner_embeddings(
+        [normalize_embedding(rng.standard_normal(128)).tolist() for _ in range(5)],
+        "Owner",
+    )
+    cfg_path = tmp_path / "facelock_config.json"
+    vault_dir = tmp_path / "vault"
+    test_key = b"K" * 32
+
+    save_config(cfg, cfg_path, seal_key=test_key, vault_dir=vault_dir)
+    loaded = load_config(cfg_path)
+    assert loaded.integrity_mac
+    assert verify_config_integrity(loaded, key=test_key, vault_dir=vault_dir) == (True, "valid")
+
+    # Attack 1: Lower match_threshold in JSON
+    tampered_thresh = FaceLockConfig.from_dict(loaded.to_dict())
+    tampered_thresh.match_threshold = 0.05
+    assert verify_config_integrity(tampered_thresh, key=test_key, vault_dir=vault_dir) == (False, "tampered")
+
+    # Attack 2: Inject attacker embedding
+    tampered_emb = FaceLockConfig.from_dict(loaded.to_dict())
+    tampered_emb.owner_embeddings[0][0] += 0.25
+    assert verify_config_integrity(tampered_emb, key=test_key, vault_dir=vault_dir) == (False, "tampered")
+
+    # Attack 3: Strip integrity_mac field
+    stripped = FaceLockConfig.from_dict(loaded.to_dict())
+    stripped.integrity_mac = ""
+    assert verify_config_integrity(stripped, key=test_key, vault_dir=vault_dir) == (False, "missing")
+
+
+def test_auth_service_rejects_tampered_config_and_enforces_lockout(tmp_path: Path) -> None:
+    cfg = FaceLockConfig()
+    rng = np.random.default_rng(99)
+    cfg.set_owner_embeddings([normalize_embedding(rng.standard_normal(128)).tolist()], "Owner")
+    cfg_path = tmp_path / "facelock_config.json"
+    vault_dir = tmp_path / "vault"
+    save_config(cfg, cfg_path, vault_dir=vault_dir)
+
+    srv = FaceLockAuthServer(config_path=cfg_path, vault_dir=vault_dir, strict_acl=False)
+
+    # 1) Tamper config on disk -> AuthService MUST reject Win+L scan before opening camera!
+    tampered = load_config(cfg_path)
+    tampered.match_threshold = 0.01
+    res = srv._run_biometric_scan({"sid": "S-1-5-21-1", "username": "Tester"}, tampered)
+    assert res["ok"] is False and res["verified"] is False
+    assert "thay đổi trái phép" in res["reason"]
+
+    # 2) Strip integrity_mac while seal key exists -> MUST ALSO reject!
+    stripped = load_config(cfg_path)
+    stripped.integrity_mac = ""
+    res_strip = srv._run_biometric_scan({"sid": "S-1-5-21-1", "username": "Tester"}, stripped)
+    assert res_strip["ok"] is False and res_strip["verified"] is False
+    assert "thay đổi trái phép" in res_strip["reason"]
+
+    # 3) Brute-force 3-strike & 5-strike exponential lockout
+    sid = "S-1-5-21-BRUTE"
+    srv._record_failed_attempt(sid)
+    srv._record_failed_attempt(sid)
+    msg3 = srv._record_failed_attempt(sid)
+    assert "15 giây" in msg3
+    blocked = srv._run_biometric_scan({"sid": sid}, load_config(cfg_path))
+    assert blocked["ok"] is False and "chống dò" in blocked["reason"]
+
+    srv._lockout_until.pop(sid, None)
+    srv._record_failed_attempt(sid)
+    msg5 = srv._record_failed_attempt(sid)
+    assert "120 giây" in msg5
+
+
 def test_windows_system_events_decode_power_display_and_session() -> None:
     hook = WindowsEventHook()
     fired: list[str] = []
@@ -463,12 +540,19 @@ def test_named_pipe_auth_service_ping_scan_and_cancel(tmp_path: Path) -> None:
         assert ping["camera_on"] is False
 
         scan = send_pipe_request(
-            {"cmd": "scan", "sid": "S-1-5-21-1", "username": "Tester", "timeout": 8},
+            {
+                "cmd": "scan",
+                "sid": "S-1-5-21-1",
+                "username": "Tester",
+                "timeout": 8,
+                "nonce": "deadbeef12345678cafebabe87654321",
+            },
             pipe_name=pipe_name,
         )
         assert scan["ok"] is True
         assert scan["verified"] is True
         assert scan["confidence"] == 96
+        assert scan["nonce"] == "deadbeef12345678cafebabe87654321"
         assert seen_reqs and seen_reqs[0]["sid"] == "S-1-5-21-1"
 
         cancel = send_pipe_request({"cmd": "cancel"}, pipe_name=pipe_name)

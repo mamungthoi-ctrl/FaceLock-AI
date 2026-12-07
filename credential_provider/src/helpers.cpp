@@ -162,8 +162,16 @@ HRESULT DecryptVaultPassword(
     DATA_BLOB inBlob{cbCipher, cipher.data()};
     DATA_BLOB entBlob{static_cast<DWORD>(entropy.size()), entropy.data()};
     DATA_BLOB outBlob{};
-    if (!CryptUnprotectData(&inBlob, nullptr, &entBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
-        return HRESULT_FROM_WIN32(GetLastError());
+    BOOL decOk = CryptUnprotectData(&inBlob, nullptr, &entBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob);
+    DWORD decErr = decOk ? 0 : GetLastError();
+
+    // Immediately wipe intermediate cipher, SID entropy & preimage buffers from RAM
+    if (!cipher.empty()) SecureZeroMemory(cipher.data(), cipher.size());
+    if (!entropy.empty()) SecureZeroMemory(entropy.data(), entropy.size());
+    if (!preimage.empty()) SecureZeroMemory(preimage.data(), preimage.size());
+
+    if (!decOk) {
+        return HRESULT_FROM_WIN32(decErr);
     }
 
     // Password was stored as UTF-16LE bytes

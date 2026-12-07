@@ -16,6 +16,14 @@ FaceLockCredential::FaceLockCredential() {
 
 FaceLockCredential::~FaceLockCredential() {
     StopScanThread();
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (!_verifiedDpapiB64.empty()) {
+            SecureZeroMemory(_verifiedDpapiB64.data(), _verifiedDpapiB64.size());
+            _verifiedDpapiB64.clear();
+        }
+        _verified = false;
+    }
     if (_pEvents) {
         _pEvents->Release();
         _pEvents = nullptr;
@@ -379,9 +387,12 @@ IFACEMETHODIMP FaceLockCredential::GetSerialization(
             dom = _verifiedDomain;
             user = _verifiedUser;
             dpapiB64 = _verifiedDpapiB64;
-            // One-shot consumption: require fresh FaceID verification for every unlock!
+            // One-shot consumption: securely wipe stored DPAPI blob so fresh FaceID is required!
             _verified = false;
-            _verifiedDpapiB64.clear();
+            if (!_verifiedDpapiB64.empty()) {
+                SecureZeroMemory(_verifiedDpapiB64.data(), _verifiedDpapiB64.size());
+                _verifiedDpapiB64.clear();
+            }
         }
     }
 
@@ -399,6 +410,10 @@ IFACEMETHODIMP FaceLockCredential::GetSerialization(
     // Decrypt Windows password inside LogonUI/SYSTEM via DPAPI, pack KERB logon, then wipe RAM!
     std::wstring password;
     HRESULT hr = DecryptVaultPassword(dpapiB64, _userSid, password);
+    if (!dpapiB64.empty()) {
+        SecureZeroMemory(dpapiB64.data(), dpapiB64.size());
+        dpapiB64.clear();
+    }
     if (FAILED(hr)) {
         if (ppwszOptionalStatusText) {
             SHStrDupW(L"Không giải mã được kho DPAPI — Hãy mở FaceLock AI để lưu lại mật khẩu.", ppwszOptionalStatusText);
@@ -424,6 +439,7 @@ IFACEMETHODIMP FaceLockCredential::GetSerialization(
                 *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
             }
         }
+        SecureZeroMemory(&kiul, sizeof(kiul));
     }
 
     // Always wipe decrypted password immediately after packing

@@ -96,8 +96,8 @@ def match_owner_embedding(
     mean_top = sum(top_k) / len(top_k)
     score = 0.65 * best + 0.35 * mean_top
 
-    # Strict multi-angle consensus: never lets an isolated fluke pass
-    min_consensus = max(0.32, threshold - 0.07)
+    # Strict multi-angle consensus: never lets an isolated fluke or lookalike pass
+    min_consensus = max(0.34, threshold - 0.06)
     is_match = (score >= threshold) and (best >= threshold) and (mean_top >= min_consensus)
 
     pct = int(round(max(0.0, min(1.0, (score - 0.14) / 0.56)) * 100.0))
@@ -513,12 +513,24 @@ class BiometricFaceEngine:
         sharpness = 0.0
         brightness = 0.0
         glare_ratio = 0.0
+        skin_ratio = 1.0
         temporal_motion = -1.0
         if crop.size > 0:
             gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
             sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
             brightness = float(np.mean(gray))
             glare_ratio = float(np.mean(gray >= 250))
+
+            # Fast YCrCb skin-chroma fidelity cue (rejects B&W prints / severe screen color casts)
+            if brightness >= 60.0 and crop.shape[0] >= 24 and crop.shape[1] >= 24:
+                ycrcb = cv2.cvtColor(
+                    cv2.resize(crop, (48, 48), interpolation=cv2.INTER_AREA),
+                    cv2.COLOR_BGR2YCrCb,
+                )
+                cr = ycrcb[:, :, 1]
+                cb = ycrcb[:, :, 2]
+                skin_mask = (cr >= 128) & (cr <= 182) & (cb >= 72) & (cb <= 135)
+                skin_ratio = float(np.mean(skin_mask))
 
             # Anti-frozen-frame micro temporal pixel difference (32x32 normalized gray crop)
             small_g = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -577,13 +589,16 @@ class BiometricFaceEngine:
                 cheek_z = 0.5 * (float(lms[234].z) + float(lms[454].z))
                 result.depth_3d = max(0.0, cheek_z - nose_z)
 
-                # Anti-spoof checks: flat depth or glossy screen glare + low texture
-                if result.depth_3d < 0.015:
+                # Multi-cue anti-spoof checks: flat 3D depth, glossy phone screen glare, or non-skin print
+                if result.depth_3d < 0.017:
                     result.spoof_suspected = True
                     result.spoof_reason = "thiếu chiều sâu 3D"
-                elif glare_ratio > 0.26 and sharpness < 48.0:
+                elif glare_ratio > 0.22 and sharpness < 55.0:
                     result.spoof_suspected = True
                     result.spoof_reason = "phản xạ màn hình"
+                elif brightness >= 60.0 and skin_ratio < 0.16:
+                    result.spoof_suspected = True
+                    result.spoof_reason = "màu da bất thường / ảnh in"
 
                 if lm_res.face_blendshapes and lm_res.face_blendshapes[0]:
                     bs = {str(c.category_name): float(c.score) for c in lm_res.face_blendshapes[0]}

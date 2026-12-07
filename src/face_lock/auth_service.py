@@ -30,9 +30,17 @@ import threading
 import time
 from typing import Callable
 
+import cv2
+
 from .camera import FaceCamera
-from .config import FaceLockConfig, load_config
+from .config import (
+    FaceLockConfig,
+    intruder_logs_dir,
+    load_config,
+    verify_config_integrity,
+)
 from .cred_vault import default_vault_dir, load_vault_record
+from .integrity import SEAL_KEY_FILENAME
 from .face_engine import BiometricFaceEngine, LivenessSession
 
 DEFAULT_PIPE_NAME = r"\\.\pipe\FaceLockAuthPipe"
@@ -41,7 +49,9 @@ PIPE_ACCESS_DUPLEX = 0x00000003
 PIPE_TYPE_BYTE = 0x00000000
 PIPE_READMODE_BYTE = 0x00000000
 PIPE_WAIT = 0x00000000
+PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
 PIPE_UNLIMITED_INSTANCES = 255
+MIN_WINLOGON_THRESHOLD = 0.42
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 ERROR_PIPE_CONNECTED = 535
 ERROR_BROKEN_PIPE = 109
@@ -231,6 +241,10 @@ class FaceLockAuthServer:
         self._engine: BiometricFaceEngine | None = None
         self._camera_on = False
         self._thread: threading.Thread | None = None
+        # Brute-force / anti-hammering protection per Windows SID
+        self._failed_attempts: dict[str, int] = {}
+        self._lockout_until: dict[str, float] = {}
+        self._last_intruder_snap_ts: float = -100.0
 
     def _log(self, msg: str) -> None:
         if self._logger:
@@ -276,7 +290,7 @@ class FaceLockAuthServer:
             pipe = _kernel32.CreateNamedPipeW(
                 self.pipe_name,
                 PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 16384,
                 16384,
@@ -353,13 +367,17 @@ class FaceLockAuthServer:
 
         if cmd == "scan":
             self._cancel_scan_evt.clear()
+            nonce = str(req.get("nonce", ""))[:64]
             self._log(
                 f"Nhan lenh SCAN (user={req.get('username', '?')}, timeout={req.get('timeout', 10)}s)"
             )
             with self._scan_lock:
                 if self._custom_scan_handler is not None:
-                    return self._custom_scan_handler(req, self._cancel_scan_evt)
-                res = self._run_biometric_scan(req, cfg)
+                    res = dict(self._custom_scan_handler(req, self._cancel_scan_evt))
+                else:
+                    res = self._run_biometric_scan(req, cfg)
+                if nonce:
+                    res["nonce"] = nonce
                 if res.get("verified"):
                     ms = res.get("elapsed_ms", 0)
                     self._log(
@@ -371,10 +389,79 @@ class FaceLockAuthServer:
 
         return {"ok": False, "reason": f"Lệnh không hợp lệ: {cmd}"}
 
+    def _save_winlogon_intruder(self, frame_bgr, bbox: tuple[int, int, int, int], pct: int, tag: str) -> None:
+        now = time.monotonic()
+        if now - self._last_intruder_snap_ts < 8.0:
+            return
+        self._last_intruder_snap_ts = now
+        try:
+            out = frame_bgr.copy()
+            x, y, w, h = bbox
+            if w > 0 and h > 0:
+                cv2.rectangle(out, (x, y), (x + w, y + h), (58, 69, 255), 3)
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cv2.putText(
+                out,
+                f"WINLOGON {tag} {stamp} ({pct}%)",
+                (14, 34),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.70,
+                (58, 69, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            fname = f"winlogon_intruder_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+            fpath = intruder_logs_dir() / fname
+            ok, buf = cv2.imencode(".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            if ok:
+                fpath.write_bytes(buf.tobytes())
+                self._log(f"DA CHUP ANH KE LA TREN WIN+L: {fname} ({tag}, {pct}%)")
+        except Exception:
+            pass
+
+    def _record_failed_attempt(self, sid_key: str) -> str:
+        cnt = self._failed_attempts.get(sid_key, 0) + 1
+        self._failed_attempts[sid_key] = cnt
+        now = time.monotonic()
+        if cnt >= 5:
+            self._lockout_until[sid_key] = now + 120.0
+            self._log(f"BAO MAT: Khoa tam FaceID 120s do {cnt} lan that bai lien tiep!")
+            return "Thất bại 5 lần — Tạm khóa FaceID 120 giây. Hãy nhập mật khẩu Windows!"
+        if cnt >= 3:
+            self._lockout_until[sid_key] = now + 15.0
+            self._log(f"BAO MAT: Khoa tam FaceID 15s do {cnt} lan that bai lien tiep.")
+            return f"Thất bại {cnt} lần — Chờ 15 giây hoặc nhập mật khẩu Windows."
+        return "Hết nhịp quét FaceID — hãy bấm Quét lại hoặc dùng mật khẩu"
+
     def _run_biometric_scan(self, req: dict, cfg: FaceLockConfig) -> dict:
         sid = str(req.get("sid", "")).strip()
+        sid_key = sid or "default"
+        now = time.monotonic()
+
+        # 1. Anti-brute-force lockout check BEFORE touching camera!
+        lock_until = self._lockout_until.get(sid_key, 0.0)
+        if now < lock_until:
+            rem = int(lock_until - now) + 1
+            return {
+                "ok": False,
+                "verified": False,
+                "reason": f"FaceID tạm khóa chống dò ({rem}s) — Hãy nhập mật khẩu Windows",
+            }
+
         if not cfg.is_enrolled:
             return {"ok": False, "verified": False, "reason": "Chưa đăng ký khuôn mặt chủ nhân"}
+
+        # 2. Cryptographic HMAC-DPAPI integrity check (also blocks MAC-strip downgrade attacks!)
+        seal_key_exists = (self.vault_dir / SEAL_KEY_FILENAME).exists()
+        if cfg.integrity_mac or seal_key_exists:
+            mac_ok, mac_status = verify_config_integrity(cfg, vault_dir=self.vault_dir)
+            if not mac_ok:
+                self._log(f"CANH BAO BAO MAT: Tu choi Win+L vi config integrity={mac_status}!")
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "reason": "Cấu hình sinh trắc bị thay đổi trái phép — Hãy nhập mật khẩu Windows & đăng ký lại!",
+                }
 
         vault = load_vault_record(sid, vault_dir=self.vault_dir) if sid else None
         if vault is None:
@@ -387,12 +474,17 @@ class FaceLockAuthServer:
         timeout_sec = float(req.get("timeout", cfg.scan_timeout_sec or 10))
         timeout_sec = max(4.0, min(25.0, timeout_sec))
 
+        # 3. Hard security floor on Win+L: NEVER allow weak threshold or quick no-liveness mode!
+        effective_threshold = max(MIN_WINLOGON_THRESHOLD, float(cfg.match_threshold))
+        effective_mode = (
+            "blink_or_turn"
+            if cfg.liveness_mode in ("random_challenge", "quick")
+            else cfg.liveness_mode
+        )
+
         t_start = time.perf_counter()
         engine = self._get_engine()
         engine.reset_temporal()
-        # LogonUI shows static prompt ("Nhìn camera & nháy mắt"), so map random_challenge -> blink_or_turn
-        # while keeping strict 0.46 128-D consensus, 3D depth, anti-frozen, anti-glare & multi-face guards!
-        effective_mode = "blink_or_turn" if cfg.liveness_mode == "random_challenge" else cfg.liveness_mode
         liveness = LivenessSession(effective_mode)
         cam = FaceCamera(
             camera_index=cfg.camera_index,
@@ -411,12 +503,15 @@ class FaceLockAuthServer:
             deadline = time.monotonic() + timeout_sec
             last_id = -1
             best_pct = 0
+            stranger_since: float | None = None
             while not self._stop_evt.is_set() and not self._cancel_scan_evt.is_set():
-                if time.monotonic() >= deadline:
+                now_loop = time.monotonic()
+                if now_loop >= deadline:
+                    reason = self._record_failed_attempt(sid_key)
                     return {
                         "ok": False,
                         "verified": False,
-                        "reason": "Hết nhịp quét FaceID — hãy bấm Quét lại hoặc dùng mật khẩu",
+                        "reason": reason,
                     }
                 # Event-driven 0ms wakeup when the next camera frame arrives!
                 pkt = cam.wait_for_frame(last_id, timeout=0.06)
@@ -427,7 +522,7 @@ class FaceLockAuthServer:
                 analysis = engine.analyze(
                     pkt.frame_bgr,
                     owner_embeddings=cfg.owner_embeddings,
-                    threshold=cfg.match_threshold,
+                    threshold=effective_threshold,
                     run_liveness=True,
                 )
                 best_pct = max(best_pct, analysis.confidence_pct)
@@ -435,7 +530,23 @@ class FaceLockAuthServer:
                 if analysis.face_found and analysis.is_owner and prog > 0.3:
                     deadline = max(deadline, time.monotonic() + 3.0)
 
+                # Capture intruder/spoof evidence during Win+L attempts!
+                if cfg.capture_intruders and analysis.face_found and (
+                    not analysis.is_owner or analysis.spoof_suspected
+                ):
+                    if stranger_since is None:
+                        stranger_since = now_loop
+                    elif (now_loop - stranger_since) >= 1.5:
+                        tag = "SPOOF" if analysis.spoof_suspected else "INTRUDER"
+                        self._save_winlogon_intruder(
+                            pkt.frame_bgr, analysis.bbox, analysis.confidence_pct, tag
+                        )
+                else:
+                    stranger_since = None
+
                 if unlocked:
+                    self._failed_attempts[sid_key] = 0
+                    self._lockout_until.pop(sid_key, None)
                     elapsed_ms = int(round((time.perf_counter() - t_start) * 1000.0))
                     return {
                         "ok": True,
