@@ -15,6 +15,7 @@ from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QIcon, QImage, QP
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QFormLayout,
     QFrame,
     QGroupBox,
@@ -45,7 +46,9 @@ from ..config import FaceLockConfig, intruder_logs_dir, project_root, save_confi
 from ..cred_vault import (
     delete_vault_record,
     get_current_windows_identity,
+    get_windows_account_details,
     has_saved_vault,
+    load_vault_record,
     save_windows_credential,
     verify_windows_password,
 )
@@ -66,6 +69,134 @@ class _NoScrollWheelFilter(QObject):
             event.ignore()
             return True
         return super().eventFilter(obj, event)
+
+
+class _WinVaultDialog(QDialog):
+    """Clean dialog supporting BOTH Microsoft Personal Account (MSA) and Local Windows accounts."""
+
+    def __init__(self, acct_info: dict[str, str], saved_rec: dict | None = None, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Lưu kho mật khẩu Win+L (DPAPI)")
+        self.setMinimumWidth(520)
+        self._info = acct_info
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+
+        title = QLabel("Thiết lập tài khoản mở khóa màn hình gốc Windows (Win+L)")
+        title.setStyleSheet("font-size: 14px; font-weight: 700; color: #F5F5F7;")
+        lay.addWidget(title)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.type_combo = QComboBox()
+        self.type_combo.addItem("Tài khoản Microsoft cá nhân (MicrosoftAccount)", "microsoft")
+        self.type_combo.addItem("Tài khoản cục bộ Windows (Local)", "local")
+
+        init_type = (
+            str(saved_rec.get("account_type", ""))
+            if isinstance(saved_rec, dict) and saved_rec.get("account_type")
+            else acct_info.get("account_type", "local")
+        )
+        t_idx = self.type_combo.findData(init_type)
+        if t_idx >= 0:
+            self.type_combo.setCurrentIndex(t_idx)
+        self.type_combo.currentIndexChanged.connect(self._on_type_changed)
+        form.addRow("Loại tài khoản:", self.type_combo)
+
+        self.user_input = QLineEdit()
+        saved_user = str(saved_rec.get("username", "")) if isinstance(saved_rec, dict) else ""
+        if init_type == "microsoft":
+            self.user_input.setText(saved_user if "@" in saved_user else acct_info.get("msa_email", ""))
+            self.user_input.setPlaceholderText("Ví dụ: tenban@gmail.com hoặc tenban@outlook.com")
+        else:
+            self.user_input.setText(acct_info.get("local_username", ""))
+            self.user_input.setPlaceholderText("Tên tài khoản Windows cục bộ")
+        self.lbl_user = QLabel("Email Microsoft:" if init_type == "microsoft" else "Tên tài khoản:")
+        form.addRow(self.lbl_user, self.user_input)
+
+        self.pw_input = QLineEdit()
+        self.pw_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pw_input.setPlaceholderText("Nhập mật khẩu tài khoản Microsoft hoặc mật khẩu Windows...")
+        form.addRow("Mật khẩu:", self.pw_input)
+
+        self.chk_show_pw = QCheckBox("Hiện mật khẩu khi gõ")
+        self.chk_show_pw.toggled.connect(
+            lambda show: self.pw_input.setEchoMode(
+                QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
+            )
+        )
+        form.addRow("", self.chk_show_pw)
+        lay.addLayout(form)
+
+        note = QLabel(
+            "• <b>Tài khoản Microsoft cá nhân:</b> Nhập đúng Email & <b>mật khẩu tài khoản Microsoft</b> "
+            "(không dùng mã PIN 4 số Windows Hello). Hệ thống tự gắn miền <code>MicrosoftAccount</code> "
+            "và mã hóa phần cứng DPAPI gắn riêng với Windows SID.<br>"
+            "• <b>Lưu ý Windows 11:</b> Nếu máy đang bật <i>Only allow Windows Hello sign-in for Microsoft accounts</i> "
+            "trong Windows Settings → Sign-in options, hãy tắt tùy chọn đó để Windows cho phép mở khóa bằng FaceLock AI."
+        )
+        note.setWordWrap(True)
+        note.setTextFormat(Qt.TextFormat.RichText)
+        note.setStyleSheet(
+            "background-color: #11141E; border: 1px solid rgba(255,255,255,0.09); "
+            "border-radius: 10px; padding: 10px; color: rgba(235,235,245,0.75); font-size: 11.5px; line-height: 1.45;"
+        )
+        lay.addWidget(note)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        btn_cancel = QPushButton("Hủy")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("Lưu && Mã hóa DPAPI")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_ok.clicked.connect(self._on_submit)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        lay.addLayout(btns)
+        self.adjustSize()
+
+    def _on_type_changed(self, _idx: int) -> None:
+        is_msa = self.type_combo.currentData() == "microsoft"
+        if is_msa:
+            self.lbl_user.setText("Email Microsoft:")
+            self.user_input.setPlaceholderText("Ví dụ: tenban@gmail.com hoặc tenban@outlook.com")
+            if "@" not in self.user_input.text():
+                self.user_input.setText(self._info.get("msa_email", ""))
+        else:
+            self.lbl_user.setText("Tên tài khoản:")
+            self.user_input.setPlaceholderText("Tên tài khoản Windows cục bộ")
+            if "@" in self.user_input.text() or not self.user_input.text().strip():
+                self.user_input.setText(self._info.get("local_username", ""))
+
+    def _on_submit(self) -> None:
+        is_msa = self.type_combo.currentData() == "microsoft"
+        user = self.user_input.text().strip()
+        pw = self.pw_input.text()
+        if is_msa and ("@" not in user or "." not in user.split("@", 1)[-1]):
+            QMessageBox.warning(
+                self,
+                "Thiếu Email Microsoft",
+                "Vui lòng nhập đúng địa chỉ Email tài khoản Microsoft cá nhân của bạn (ví dụ: tenban@gmail.com).",
+            )
+            return
+        if not user:
+            QMessageBox.warning(self, "Thiếu tên tài khoản", "Vui lòng nhập tên tài khoản Windows.")
+            return
+        if not pw:
+            QMessageBox.warning(self, "Thiếu mật khẩu", "Vui lòng nhập mật khẩu đăng nhập.")
+            return
+        self.accept()
+
+    def result_values(self) -> tuple[str, str, str, str]:
+        acc_type = str(self.type_combo.currentData() or "local")
+        user = self.user_input.text().strip()
+        if "@" in user:
+            acc_type = "microsoft"
+        domain = "MicrosoftAccount" if acc_type == "microsoft" else self._info.get("local_domain", ".")
+        return acc_type, domain, user, self.pw_input.text()
 
 
 def create_facelock_icon(camera_active: bool = False) -> QIcon:
@@ -692,12 +823,12 @@ class MainWindow(QMainWindow):
         lay.addWidget(g_st)
 
         # Vault & Diagnostic Actions
-        g_act = QGroupBox("🔐 Thiết lập & Thao tác")
+        g_act = QGroupBox("🔐 Thiết lập && Thao tác")
         v_act = QVBoxLayout(g_act)
         v_act.setSpacing(8)
 
         row1 = QHBoxLayout()
-        btn_save_vault = QPushButton("🔐 Lưu mật khẩu Windows (Mã hóa DPAPI)")
+        btn_save_vault = QPushButton("🔐 Lưu mật khẩu Windows / Microsoft (DPAPI)")
         btn_save_vault.setObjectName("PrimaryBtn")
         btn_save_vault.clicked.connect(self._on_save_win_vault)
 
@@ -709,10 +840,10 @@ class MainWindow(QMainWindow):
         v_act.addLayout(row1)
 
         row2 = QHBoxLayout()
-        btn_refresh_wl = QPushButton("↻ Kiểm tra trạng thái Win+L & Pipe")
+        btn_refresh_wl = QPushButton("↻ Kiểm tra trạng thái Win+L && Pipe")
         btn_refresh_wl.clicked.connect(self._refresh_winlogon_status)
 
-        btn_open_cp = QPushButton("📂 Mở thư mục C++ & Script cài đặt")
+        btn_open_cp = QPushButton("📂 Mở thư mục C++ && Script cài đặt")
         btn_open_cp.clicked.connect(self._on_open_cp_dir)
         row2.addWidget(btn_refresh_wl)
         row2.addWidget(btn_open_cp)
@@ -1329,14 +1460,26 @@ class MainWindow(QMainWindow):
             )
 
     def _refresh_winlogon_status(self) -> None:
-        dom, user, sid = get_current_windows_identity()
-        self.lbl_wl_user.setText(f"{dom}\\{user}  ({sid or 'Không rõ SID'})")
+        info_acct = get_windows_account_details()
+        sid = info_acct["sid"]
+        saved_rec = load_vault_record(sid) if sid else None
 
-        if sid and has_saved_vault(sid):
-            self.lbl_wl_vault.setText("✓ Đã mã hóa & lưu an toàn (DPAPI + SID)")
+        if saved_rec:
+            disp_dom = saved_rec.get("domain", info_acct["domain"])
+            disp_user = saved_rec.get("username", info_acct["username"])
+            is_msa = (
+                saved_rec.get("account_type") == "microsoft"
+                or str(disp_dom).lower() == "microsoftaccount"
+                or "@" in str(disp_user)
+            )
+            tag = "Tài khoản Microsoft cá nhân" if is_msa else "Tài khoản cục bộ"
+            self.lbl_wl_user.setText(f"{disp_dom}\\{disp_user}  ({tag})")
+            self.lbl_wl_vault.setText(f"✓ Đã lưu an toàn (DPAPI + SID • {tag})")
             self.lbl_wl_vault.setStyleSheet("font-weight: 700; color: #34D399;")
         else:
-            self.lbl_wl_vault.setText("⚠ Chưa lưu mật khẩu Windows")
+            tag = "Microsoft cá nhân" if info_acct["account_type"] == "microsoft" else "Cục bộ"
+            self.lbl_wl_user.setText(f"{info_acct['domain']}\\{info_acct['username']}  ({tag})")
+            self.lbl_wl_vault.setText("⚠ Chưa lưu mật khẩu Windows / Microsoft")
             self.lbl_wl_vault.setStyleSheet("font-weight: 700; color: #FBBF24;")
 
         built_dll_dev = project_root() / "credential_provider" / "build" / "Release" / "FaceLockCredentialProvider.dll"
@@ -1382,42 +1525,59 @@ class MainWindow(QMainWindow):
             self.lbl_wl_pipe.setStyleSheet("font-weight: 600; color: #94A3B8;")
 
     def _on_save_win_vault(self) -> None:
-        dom, user, sid = get_current_windows_identity()
+        acct_info = get_windows_account_details()
+        sid = acct_info["sid"]
         if not sid:
             QMessageBox.warning(self, "Lỗi SID", "Không đọc được Windows SID của tài khoản hiện tại.")
             return
 
-        pw, ok = QInputDialog.getText(
-            self,
-            "Lưu mật khẩu Windows cho Win+L (DPAPI)",
-            f"Nhập mật khẩu đăng nhập Windows của tài khoản '{dom}\\{user}':\n"
-            "(Mật khẩu sẽ được xác thực qua Windows LogonUserW và mã hóa DPAPI gắn với SID — không lưu dạng chữ thuần).",
-            QLineEdit.EchoMode.Password,
-        )
-        if not ok:
+        saved_rec = load_vault_record(sid)
+        dlg = _WinVaultDialog(acct_info, saved_rec=saved_rec, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
-        if not verify_windows_password(user, pw, dom):
-            ans = QMessageBox.warning(
+        acc_type, dom, user, pw = dlg.result_values()
+        verified = verify_windows_password(user, pw, dom)
+
+        # For Microsoft Personal Accounts, NEVER block or show scary warnings if Windows Hello/CloudAP
+        # doesn't cache NTLM locally — allow saving directly so MSA sign-in works seamlessly!
+        if not verified and acc_type != "microsoft":
+            ans = QMessageBox.question(
                 self,
-                "Không xác thực được mật khẩu Windows",
-                "Windows báo mật khẩu vừa nhập không khớp với tài khoản cục bộ hiện tại "
-                "(hoặc tài khoản của bạn dùng Microsoft Account / chưa đặt mật khẩu).\n\n"
+                "Xác nhận mật khẩu cục bộ",
+                f"Windows chưa khớp ngay mật khẩu cục bộ cho '{dom}\\{user}' "
+                "(hoặc tài khoản này liên kết Microsoft Account).\n\n"
                 "Bạn vẫn muốn lưu mật khẩu này vào kho DPAPI không?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
             )
             if ans != QMessageBox.StandardButton.Yes:
                 return
 
         try:
-            save_windows_credential(dom, user, pw, sid, machine_scope=True)
+            save_windows_credential(
+                dom,
+                user,
+                pw,
+                sid,
+                machine_scope=True,
+                account_type=acc_type,
+            )
             self._refresh_winlogon_status()
-            self._append_log(f"✓ Đã mã hóa & lưu kho DPAPI cho tài khoản {dom}\\{user}.")
+            tag = "Tài khoản Microsoft cá nhân" if acc_type == "microsoft" else "Tài khoản cục bộ"
+            if verified:
+                ver_txt = " (đã xác thực Windows)"
+            elif acc_type == "microsoft":
+                ver_txt = " (chế độ Microsoft Account / CloudAP)"
+            else:
+                ver_txt = " (đã lưu trực tiếp vào kho DPAPI)"
+            self._append_log(f"✓ Đã mã hóa & lưu kho DPAPI cho {tag}: {dom}\\{user}{ver_txt}.")
             QMessageBox.information(
                 self,
                 "Đã lưu thành công!",
-                "Mật khẩu Windows đã được mã hóa an toàn bằng Windows DPAPI (LocalMachine + SID).",
+                f"Đã mã hóa an toàn bằng Windows DPAPI cho:\n"
+                f"• {tag}: {dom}\\{user}{ver_txt}\n\n"
+                "Bạn có thể khóa Win + L để thử mở khóa khuôn mặt ngay!",
             )
         except Exception as exc:
             QMessageBox.critical(self, "Lỗi DPAPI", f"Không thể lưu kho mật khẩu: {exc}")

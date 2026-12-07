@@ -803,3 +803,62 @@ def test_neural_pad_zero_tolerance_and_blink_twice_challenge() -> None:
 
     natural_scene = np.full((300, 400, 3), 130, dtype=np.uint8)
     assert detect_screen_bezel_spoof(natural_scene, 145, 70, 110, 140) is False
+
+
+def test_microsoft_personal_account_vault_and_dialog(tmp_path: Path) -> None:
+    import os
+    from face_lock.cred_vault import get_windows_account_details
+
+    info = get_windows_account_details()
+    assert info["account_type"] in ("local", "microsoft")
+    assert info["local_username"]
+    assert info["sid"]
+
+    # 1) Save Microsoft Personal Account (MicrosoftAccount\email) without restriction
+    test_sid = "S-1-5-21-5555-6666-7777-1001"
+    msa_email = "user.personal@outlook.com"
+    msa_pw = "MSA_SuperSecret_2026!"
+    save_windows_credential(
+        domain="DESKTOP-TEST",  # even if local domain passed, MSA auto-canonicalizes to MicrosoftAccount!
+        username=msa_email,
+        password=msa_pw,
+        user_sid=test_sid,
+        vault_dir=tmp_path,
+        machine_scope=False,
+        account_type="microsoft",
+    )
+    rec = load_vault_record(test_sid, vault_dir=tmp_path)
+    assert rec is not None
+    assert rec["version"] == 2
+    assert rec["account_type"] == "microsoft"
+    assert rec["domain"] == "MicrosoftAccount"
+    assert rec["username"] == msa_email
+    plain = dpapi_unprotect(base64.b64decode(rec["dpapi_b64"]), user_sid=test_sid).decode("utf-16-le")
+    assert plain == msa_pw
+
+    # 2) Verify _WinVaultDialog instantiates & switches cleanly between Local and Microsoft Personal Account
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from face_lock.ui.main_window import _WinVaultDialog
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    dlg = _WinVaultDialog(
+        {
+            "account_type": "microsoft",
+            "domain": "MicrosoftAccount",
+            "username": msa_email,
+            "local_domain": "DESKTOP-TEST",
+            "local_username": "User",
+            "msa_email": msa_email,
+            "sid": test_sid,
+        },
+        saved_rec=rec,
+    )
+    dlg.pw_input.setText(msa_pw)
+    acc_type, dom, user, pw = dlg.result_values()
+    assert acc_type == "microsoft"
+    assert dom == "MicrosoftAccount"
+    assert user == msa_email
+    assert pw == msa_pw
+    dlg.close()

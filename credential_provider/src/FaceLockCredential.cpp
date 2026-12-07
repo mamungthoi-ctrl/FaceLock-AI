@@ -31,6 +31,11 @@ ActiveChallengeSpec PickRandomWinLogonChallenge() {
     return kChallenges[rnd % (sizeof(kChallenges) / sizeof(kChallenges[0]))];
 }
 
+bool IsCloudAccountDomain(const std::wstring& dom) {
+    return _wcsicmp(dom.c_str(), L"MicrosoftAccount") == 0 ||
+           _wcsicmp(dom.c_str(), L"AzureAD") == 0;
+}
+
 }  // namespace
 
 FaceLockCredential::FaceLockCredential() {
@@ -150,8 +155,19 @@ void FaceLockCredential::StartScanThread() {
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
                     _verified = true;
-                    _verifiedDomain = res.domain.empty() ? _domain : res.domain;
-                    _verifiedUser = res.username.empty() ? _username : res.username;
+                    // For Microsoft Personal Account (MicrosoftAccount\email) & Entra ID (AzureAD),
+                    // preserve the exact cloud domain/email from Windows LogonUI unless vault also
+                    // explicitly specifies a cloud account (never overwrite MSA with a local alias!).
+                    if (IsCloudAccountDomain(_domain) && !IsCloudAccountDomain(res.domain)) {
+                        _verifiedDomain = _domain;
+                        _verifiedUser = _username;
+                    } else if (IsCloudAccountDomain(res.domain) && !res.username.empty()) {
+                        _verifiedDomain = res.domain;
+                        _verifiedUser = res.username;
+                    } else {
+                        _verifiedDomain = res.domain.empty() ? _domain : res.domain;
+                        _verifiedUser = res.username.empty() ? _username : res.username;
+                    }
                     _verifiedDpapiB64 = res.dpapi_b64;
                 }
                 UpdateStatusText(
@@ -539,14 +555,26 @@ IFACEMETHODIMP FaceLockCredential::ReportResult(
 
     if (ntsStatus != 0) {
         if (ppwszOptionalStatusText) {
-            SHStrDupW(
-                L"Mật khẩu lưu trong FaceLock không khớp mật khẩu Windows hiện tại — Hãy đăng nhập bằng Password và cập nhật lại.",
-                ppwszOptionalStatusText
-            );
+            if (IsCloudAccountDomain(_domain)) {
+                SHStrDupW(
+                    L"Tài khoản Microsoft chưa khớp mật khẩu — Hãy lưu đúng mật khẩu tài khoản Microsoft (không phải mã PIN) trong FaceLock AI.",
+                    ppwszOptionalStatusText
+                );
+            } else {
+                SHStrDupW(
+                    L"Mật khẩu lưu trong FaceLock không khớp mật khẩu Windows hiện tại — Hãy đăng nhập bằng Password và cập nhật lại.",
+                    ppwszOptionalStatusText
+                );
+            }
         }
         if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_WARNING;
     }
     return S_OK;
+}
+
+bool IsCloudAccountDomain(const std::wstring& dom) {
+    return _wcsicmp(dom.c_str(), L"MicrosoftAccount") == 0 ||
+           _wcsicmp(dom.c_str(), L"AzureAD") == 0;
 }
 
 }  // namespace facelock

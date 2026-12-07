@@ -1,7 +1,7 @@
 # FaceLock AI — Mở khóa Khuôn mặt chuẩn Apple Face ID cho Windows 10/11
 
 > **Tác giả:** [mamungthoi-ctrl](https://github.com/mamungthoi-ctrl)  
-> **Phiên bản:** `v1.3.0` • **100% Offline** • **Windows 10/11 x64**
+> **Phiên bản:** `v1.3.1` • **100% Offline** • **Windows 10/11 x64**
 
 Ứng dụng mở khóa máy tính Windows bằng khuôn mặt dùng webcam thường, kết hợp **OpenCV YuNet + SFace 128-D**, **MediaPipe 3D Anti-Spoof Liveness**, **Windows Credential Provider V2 (C++20 COM DLL)** cho màn hình khóa gốc **`Win + L` & bật nguồn máy**, giao diện **Apple Liquid Glass Dynamic Island 165 FPS** và **Chống nhìn trộm phía sau (Privacy Guard)**.
 
@@ -9,9 +9,9 @@
 
 ## Tải bộ cài nhanh (không cần cài Python hay Visual Studio)
 
-👉 Tải trực tiếp **`FaceLockAI_Setup_v1.3.0.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
+👉 Tải trực tiếp **`FaceLockAI_Setup_v1.3.1.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
 
-1. Chạy `FaceLockAI_Setup_v1.3.0.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
+1. Chạy `FaceLockAI_Setup_v1.3.1.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
 2. Mở **FaceLock AI** → bấm **Đăng ký khuôn mặt** (5 góc) → **Đặt mã PIN dự phòng**.
 3. Vào tab **Màn hình khóa gốc (Win+L)** → bấm **Lưu mật khẩu Windows (DPAPI)** để dùng mở khóa ngay ở **`Win + L`** và khi bật nguồn máy.
 
@@ -21,6 +21,7 @@
 
 - **Mở khóa gốc Windows (`Win + L` & khởi động máy)**:
   - Tích hợp chính thức qua **Windows Credential Provider V2 (`ICredentialProviderV2`)** biên dịch C++20 (`/MT`) + dịch vụ `NT AUTHORITY\SYSTEM` qua Named Pipe bảo mật DACL.
+  - Hỗ trợ đầy đủ cả **Tài khoản Microsoft cá nhân (`MicrosoftAccount\email`)** (tự nhận diện email, xác thực `LOGON32_LOGON_INTERACTIVE`/`UNLOCK`, không chặn cảnh báo) lẫn **Tài khoản cục bộ Windows**.
   - Mật khẩu Windows được mã hóa phần cứng **DPAPI (`CRYPTPROTECT_LOCAL_MACHINE`) + entropy gắn với SID tài khoản**, luôn giữ nguyên ô Password gốc của Windows làm dự phòng.
   - Mở khóa `Win + L` xong **không quét lại lần 2** — chỉ lướt nhẹ viên thuốc **`Face ID • Đã mở khóa`** rồi tự biến mất.
 - **Gia cố bảo mật cấp hệ thống (v1.2)**:
@@ -82,7 +83,7 @@ $env:PYTHONPATH = "src"
   ```powershell
   .\credential_provider\scripts\build_and_verify.ps1
   ```
-- Đóng gói bộ cài độc lập `release\FaceLockAI_Setup_v1.3.0.exe` (cần PyInstaller + Inno Setup 6):
+- Đóng gói bộ cài độc lập `release\FaceLockAI_Setup_v1.3.1.exe` (cần PyInstaller + Inno Setup 6):
   ```powershell
   .\installer\build_setup.ps1
   ```
