@@ -372,6 +372,10 @@ class MainWindow(QMainWindow):
         self._enroll_dialog: EnrollDialog | None = None
         self._wheel_guard = _NoScrollWheelFilter(self)
         self._win_hook = WindowsEventHook()
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(300)
+        self._save_timer.timeout.connect(self._save)
 
         # Primary Apple Dynamic Island (non-fullscreen morphing notch at top-center!)
         self._island = DynamicIslandWindow(self.config)
@@ -1464,6 +1468,9 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _save_debounced(self) -> None:
+        self._save_timer.start()
+
     def _set_cfg(self, attr: str, value) -> None:
         setattr(self.config, attr, value)
         self._save()
@@ -1562,6 +1569,23 @@ class MainWindow(QMainWindow):
             if self.config.island_auto_hide:
                 self._island._revert_timer.start(max(2500, int(self.config.island_auto_hide_sec) * 1000))
 
+    def _idle_preview_message(self) -> str:
+        mode = self._default_idle_worker_mode()
+        if mode == WorkerMode.SMART_ASSIST:
+            return (
+                "🔵 Camera đang chạy nền cho Phân tích Mắt / Sức khỏe / Privacy Display / Cử chỉ tay.\n\n"
+                "Nhấn '▶ Thử nhận diện Cam' để xem trực tiếp hình ảnh webcam, hoặc tắt hết các công tắc để TẮT 100% camera."
+            )
+        if mode == WorkerMode.PRIVACY_GUARD:
+            return (
+                "👁 Chế độ Chống nhìn trộm phía sau đang hoạt động (5→15 FPS).\n\n"
+                "Nhấn Ctrl+Alt+P để tắt khi không cần."
+            )
+        return (
+            "⚪ Camera đang TẮT (Chế độ ngủ Apple Face ID)\n\n"
+            "Đèn webcam tắt hoàn toàn — chỉ tự bật đúng lúc mở khóa."
+        )
+
     def _on_toggle_preview(self) -> None:
         self._preview_on = not self._preview_on
         if self._preview_on:
@@ -1571,13 +1595,7 @@ class MainWindow(QMainWindow):
         else:
             self.btn_toggle_cam.setText("▶ Thử nhận diện Cam")
             self._worker.set_mode(self._default_idle_worker_mode())
-            self.preview.set_message(
-                "⚪ Camera đang TẮT (Chế độ ngủ Apple Face ID)\n\n"
-                "Đèn webcam tắt hoàn toàn — chỉ tự bật đúng lúc mở khóa."
-                if not self.config.privacy_guard_enabled
-                else "👁 Chế độ Chống nhìn trộm phía sau đang hoạt động (~4 FPS).\n\n"
-                "Nhấn Ctrl+Alt+P để tắt khi không cần."
-            )
+            self.preview.set_message(self._idle_preview_message())
 
     def _on_open_enroll(self) -> None:
         dlg = EnrollDialog(self.config.owner_name, parent=self)
@@ -1687,12 +1705,7 @@ class MainWindow(QMainWindow):
         self._preview_on = False
         self.btn_toggle_cam.setText("▶ Thử nhận diện Cam")
         self._worker.set_mode(self._default_idle_worker_mode())
-        self.preview.set_message(
-            "⚪ Camera đang TẮT (Chế độ ngủ Apple Face ID)\n\n"
-            "Đã xác thực thành công và tắt camera ngay lập tức."
-            if not self.config.privacy_guard_enabled
-            else "👁 Đã mở khóa • Tiếp tục canh Chống nhìn trộm phía sau."
-        )
+        self.preview.set_message(self._idle_preview_message())
 
     def _on_attention_kept_awake(self) -> None:
         self._island.show_attention_peek(active=False, kept_awake=True)
@@ -1777,7 +1790,7 @@ class MainWindow(QMainWindow):
             shape=self.config.privacy_blur_shape,
             intensity_pct=int(val),
         )
-        self._save()
+        self._save_debounced()
 
     def _on_blur_style_changed(self, _idx: int) -> None:
         val = self.pg_style_combo.currentData()
@@ -1818,7 +1831,7 @@ class MainWindow(QMainWindow):
     def _on_gaze_tol_changed(self, val: int) -> None:
         self.config.privacy_gaze_tolerance_deg = int(val)
         self.lbl_gaze_tol.setText(f"±{int(val)}°")
-        self._save()
+        self._save_debounced()
 
     def _on_gaze_privacy_changed(self, level: float) -> None:
         if self._active_lock_ui.is_locked:
@@ -1837,6 +1850,10 @@ class MainWindow(QMainWindow):
         self._island.raise_()
 
     def _on_edit_privacy_zone(self) -> None:
+        if self._privacy_blur.is_editing_zone:
+            self._privacy_blur._on_snooze()
+            self._append_log("✓ Đã lưu vị trí vùng che Privacy Display.")
+            return
         shape = self.config.privacy_blur_shape
         if shape == "fullscreen":
             shape = "zone_rect"
@@ -1849,7 +1866,7 @@ class MainWindow(QMainWindow):
                     self.pg_shape_combo.blockSignals(False)
             self._save()
         self._privacy_blur.start_zone_editor(shape=shape)
-        self._append_log("📐 Đang chỉnh vị trí vùng che — kéo để di chuyển, kéo góc xanh để đổi cỡ, nhấn Esc để lưu.")
+        self._append_log("📐 Đang chỉnh vị trí vùng che — kéo để di chuyển, kéo góc xanh để đổi cỡ, bấm 'Lưu vùng' hoặc nhấn Esc để lưu.")
 
     def _on_privacy_zone_saved(self, x: int, y: int, w: int, h: int) -> None:
         self.config.privacy_zone_rect = [int(x), int(y), int(w), int(h)]
@@ -1861,6 +1878,7 @@ class MainWindow(QMainWindow):
         self._refresh_profile_status()
         if not self._active_lock_ui.is_locked and not self._preview_on:
             self._worker.set_mode(self._default_idle_worker_mode())
+            self.preview.set_message(self._idle_preview_message())
         any_w = (
             self.config.drowsiness_alert_enabled
             or self.config.posture_alert_enabled
@@ -1868,16 +1886,34 @@ class MainWindow(QMainWindow):
         )
         if not any_w:
             self._on_wellness_updated(WellnessSnapshot(any_enabled=False))
+        else:
+            self._on_wellness_updated(
+                WellnessSnapshot(
+                    any_enabled=True,
+                    face_detected=False,
+                    drowsiness_state="Đang bật..." if self.config.drowsiness_alert_enabled else "Đã tắt",
+                    posture_state="Đang bật..." if self.config.posture_alert_enabled else "Đã tắt",
+                    sit_minutes=0.0,
+                    break_interval_min=int(self.config.break_interval_min),
+                )
+            )
+        label_map = {
+            "drowsiness_alert_enabled": "Chống buồn ngủ / Ngủ gật",
+            "posture_alert_enabled": "Chống mỏi vai / Gù lưng",
+            "break_reminder_enabled": "Nhắc giải lao ngồi lâu",
+        }
+        self._append_log(
+            f"{'💚 Đã BẬT' if enabled else '⚪ Đã TẮT'} {label_map.get(attr, attr)}."
+        )
 
     def _on_break_min_changed(self, val: int) -> None:
         self.config.break_interval_min = int(val)
         self._save()
 
     def _on_calibrate_posture(self) -> None:
-        # Ensure camera is running briefly if all monitors were off
         if self._worker.get_mode() == WorkerMode.SLEEP:
-            self._append_log("🎯 Hãy bật ít nhất 1 chế độ (Tư thế vai cổ hoặc Làm mờ theo góc nhìn) rồi bấm Hiệu chỉnh tư thế.")
-            self._island.show_smart_toast("Hiệu chỉnh tư thế", "Hãy bật Tư thế hoặc Mờ theo góc nhìn trước", duration_ms=2200)
+            self._append_log("🎯 Hãy bật ít nhất 1 chế độ (Tư thế vai cổ, Làm mờ theo góc nhìn hoặc Thử Cam) rồi bấm Tư thế chuẩn.")
+            self._island.show_smart_toast("Tư thế chuẩn", "Hãy bật Tư thế hoặc Thử Cam trước", duration_ms=2200)
             return
         self._worker.request_calibrate_posture()
         self._append_log("🎯 Đang hiệu chỉnh góc nhìn & tư thế ngồi thẳng chuẩn...")
@@ -1908,11 +1944,25 @@ class MainWindow(QMainWindow):
                 lbl.setText("Đã tắt")
                 lbl.setStyleSheet("font-weight: 700; font-size: 12.5px; color: #94A3B8;")
             return
-        d_col = "#30D158" if snap.drowsiness_state == "Tỉnh táo" else ("#FF453A" if "Ngủ" in snap.drowsiness_state or "Gục" in snap.drowsiness_state else "#FF9F0A")
+        if snap.drowsiness_state in ("Đã tắt", "Đang chờ", "Đang bật..."):
+            d_col = "#94A3B8" if snap.drowsiness_state == "Đã tắt" else "#64D2FF"
+        elif snap.drowsiness_state == "Tỉnh táo":
+            d_col = "#30D158"
+        elif "Ngủ" in snap.drowsiness_state or "Gục" in snap.drowsiness_state:
+            d_col = "#FF453A"
+        else:
+            d_col = "#FF9F0A"
         self.lbl_well_drowsy.setText(snap.drowsiness_state)
         self.lbl_well_drowsy.setStyleSheet(f"font-weight: 700; font-size: 12.5px; color: {d_col};")
 
-        p_col = "#30D158" if snap.posture_state == "Chuẩn" else ("#94A3B8" if snap.posture_state in ("Đã tắt", "Đang chờ", "Đang học tư thế...") else "#FF9F0A")
+        if snap.posture_state == "Chuẩn":
+            p_col = "#30D158"
+        elif snap.posture_state == "Đã tắt":
+            p_col = "#94A3B8"
+        elif snap.posture_state in ("Đang chờ", "Đang bật...", "Đang học tư thế..."):
+            p_col = "#64D2FF"
+        else:
+            p_col = "#FF9F0A"
         self.lbl_well_posture.setText(snap.posture_state)
         self.lbl_well_posture.setStyleSheet(f"font-weight: 700; font-size: 12.5px; color: {p_col};")
 
@@ -2004,8 +2054,16 @@ class MainWindow(QMainWindow):
         self._refresh_profile_status()
         if not self._active_lock_ui.is_locked and not self._preview_on:
             self._worker.set_mode(self._default_idle_worker_mode())
+            self.preview.set_message(self._idle_preview_message())
         if not enabled:
             self._on_eye_analytics_updated(EyeAnalyticsSnapshot(enabled=False))
+        else:
+            self.lbl_eye_bpm.setText("Đang bật...")
+            self.lbl_eye_open.setText("—")
+            self.lbl_eye_gaze.setText("Đang bật...")
+            self.lbl_eye_health.setText("Đang chờ")
+            for lbl in (self.lbl_eye_bpm, self.lbl_eye_open, self.lbl_eye_gaze, self.lbl_eye_health):
+                lbl.setStyleSheet("font-weight: 700; font-size: 12.5px; color: #64D2FF;")
         self._append_log(
             "👀 Đã BẬT Phân tích mắt thời gian thực (BPM, hướng nhìn, sức khỏe mắt)."
             if enabled
@@ -2022,6 +2080,7 @@ class MainWindow(QMainWindow):
         self._refresh_profile_status()
         if not self._active_lock_ui.is_locked and not self._preview_on:
             self._worker.set_mode(self._default_idle_worker_mode())
+            self.preview.set_message(self._idle_preview_message())
         self._island.set_smart_gestures_active(enabled, announce=True)
         self._append_log(
             "🖐 Đã BẬT Cử chỉ tay & Vuốt chuyển Slide Trái/Phải (Ctrl+Alt+G)."
@@ -2033,7 +2092,7 @@ class MainWindow(QMainWindow):
         fval = val / 100.0
         self.config.gesture_swipe_threshold = fval
         self.lbl_swipe_th.setText(f"{fval:.2f}")
-        self._save()
+        self._save_debounced()
 
     def _on_eye_analytics_updated(self, snap: EyeAnalyticsSnapshot) -> None:
         if not hasattr(self, "lbl_eye_bpm"):
@@ -2088,6 +2147,17 @@ class MainWindow(QMainWindow):
     def _on_worker_error(self, msg: str) -> None:
         self.preview.set_error(msg)
         self._append_log(f"⚠ {msg}")
+        if "camera" in msg.lower():
+            err_css = "font-weight: 700; font-size: 12.5px; color: #FF453A;"
+            if hasattr(self, "lbl_eye_health") and self.config.eye_analytics_enabled:
+                self.lbl_eye_health.setText("Lỗi Camera")
+                self.lbl_eye_health.setStyleSheet(err_css)
+            if hasattr(self, "lbl_well_drowsy") and self.config.drowsiness_alert_enabled:
+                self.lbl_well_drowsy.setText("Lỗi Camera")
+                self.lbl_well_drowsy.setStyleSheet(err_css)
+            if hasattr(self, "lbl_well_posture") and self.config.posture_alert_enabled:
+                self.lbl_well_posture.setText("Lỗi Camera")
+                self.lbl_well_posture.setStyleSheet(err_css)
 
     def _on_worker_status(self, msg: str) -> None:
         if not self._preview_on:
@@ -2108,7 +2178,7 @@ class MainWindow(QMainWindow):
         fval = val / 100.0
         self.config.match_threshold = fval
         self.lbl_thresh.setText(f"{fval:.2f}")
-        self._save()
+        self._save_debounced()
 
     def _on_idle_action_changed(self, _idx: int) -> None:
         val = self.idle_action_combo.currentData()
@@ -2390,6 +2460,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
 
+        if self._save_timer.isActive():
+            self._save_timer.stop()
         self._save()
         self._win_hook.unregister()
         self._privacy_blur.close_all()

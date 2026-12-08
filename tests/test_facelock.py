@@ -1131,3 +1131,106 @@ def test_wellness_drowsiness_posture_and_sit_break() -> None:
     wm.update(WellnessSample(detected=False), break_reminder_enabled=True, now=t + 1.0)
     s_reset = wm.update(WellnessSample(detected=False), break_reminder_enabled=True, now=t + 65.0)
     assert s_reset.sit_minutes == 0.0
+
+
+def test_worker_smart_assist_privacy_guard_and_preview_e2e(monkeypatch) -> None:
+    """End-to-end regression test exercising FaceLockWorker across ALL active modes with zero crashes."""
+    import os
+    from PySide6.QtWidgets import QApplication
+    from face_lock import worker as wk_mod
+    from face_lock.camera import CameraFrame
+    from face_lock.worker import FaceLockWorker, WorkerMode
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    cam_holder: list[object] = []
+
+    class _MockCam:
+        def __init__(self, *args, **kwargs) -> None:
+            self.camera_index = 0
+            self.flip_horizontal = True
+            self.is_running = False
+            self.error = None
+            self._fid = 0
+            cam_holder.append(self)
+
+        def start(self) -> bool:
+            self.is_running = True
+            return True
+
+        def stop(self) -> None:
+            self.is_running = False
+
+        def wait_for_frame(self, last_id: int = -1, timeout: float = 0.05):
+            time.sleep(0.015)
+            self._fid += 1
+            return CameraFrame(np.full((480, 640, 3), 120, dtype=np.uint8), time.monotonic(), self._fid)
+
+    monkeypatch.setattr(wk_mod, "FaceCamera", _MockCam)
+
+    cfg = FaceLockConfig()
+    cfg.privacy_guard_enabled = True
+    cfg.privacy_gaze_blur_enabled = True
+    cfg.eye_analytics_enabled = True
+    cfg.hand_gestures_enabled = True
+    cfg.drowsiness_alert_enabled = True
+    cfg.posture_alert_enabled = True
+    cfg.break_reminder_enabled = True
+
+    errors: list[str] = []
+    wellness_snaps = []
+    eye_snaps = []
+    packets = []
+
+    worker = FaceLockWorker(cfg)
+    worker.error_occurred.connect(errors.append)
+    worker.wellness_updated.connect(wellness_snaps.append)
+    worker.eye_analytics_updated.connect(eye_snaps.append)
+    worker.packet_ready.connect(packets.append)
+    worker.set_mode(WorkerMode.SMART_ASSIST)
+    worker.start()
+
+    try:
+        # 1) SMART_ASSIST runs cleanly with all modules enabled
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 1.6:
+            app.processEvents()
+            time.sleep(0.02)
+        assert worker.isRunning() is True
+        assert errors == [], f"Unexpected worker errors in SMART_ASSIST: {errors}"
+        assert any(s.any_enabled for s in wellness_snaps), "Wellness snapshots must emit in SMART_ASSIST"
+        assert any(s.enabled for s in eye_snaps), "Eye analytics snapshots must emit in SMART_ASSIST"
+
+        # 2) PRIVACY_GUARD mode runs cleanly with zero AttributeError
+        worker.set_mode(WorkerMode.PRIVACY_GUARD)
+        t1 = time.monotonic()
+        while time.monotonic() - t1 < 0.7:
+            app.processEvents()
+            time.sleep(0.02)
+        assert worker.isRunning() is True
+        assert errors == [], f"Unexpected worker errors in PRIVACY_GUARD: {errors}"
+
+        # 3) PREVIEW mode emits packets AND keeps Wellness/Eye alive!
+        wellness_before = len(wellness_snaps)
+        worker.set_mode(WorkerMode.PREVIEW)
+        t2 = time.monotonic()
+        while time.monotonic() - t2 < 0.9:
+            app.processEvents()
+            time.sleep(0.02)
+        assert worker.isRunning() is True
+        assert errors == [], f"Unexpected worker errors in PREVIEW: {errors}"
+        assert len(packets) >= 1
+        assert len(wellness_snaps) > wellness_before
+
+        # 4) SLEEP turns camera completely OFF
+        worker.set_mode(WorkerMode.SLEEP)
+        t3 = time.monotonic()
+        while time.monotonic() - t3 < 0.35:
+            app.processEvents()
+            time.sleep(0.02)
+        assert cam_holder and cam_holder[-1].is_running is False
+    finally:
+        worker.request_stop()
+        worker.wait(3000)

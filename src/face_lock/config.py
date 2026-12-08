@@ -200,8 +200,20 @@ def save_config(
     except Exception:
         pass
     tmp_path = target.with_suffix(target.suffix + ".tmp")
-    tmp_path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    tmp_path.replace(target)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp_path.write_text(payload, encoding="utf-8")
+    for attempt in range(3):
+        try:
+            tmp_path.replace(target)
+            return
+        except PermissionError:
+            if attempt == 2:
+                # Fallback direct overwrite if atomic rename is temporarily locked by AV/indexer
+                target.write_text(payload, encoding="utf-8")
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return
+            import time as _t
+            _t.sleep(0.03)

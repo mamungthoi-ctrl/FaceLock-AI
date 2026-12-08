@@ -1,5 +1,5 @@
 ====================================================================
-  FACELOCK AI v1.5.0 - FACE ID, PRIVACY DISPLAY & CHONG NGU GAT (165 FPS)
+  FACELOCK AI v1.5.1 - FACE ID, PRIVACY DISPLAY & CHONG NGU GAT (165 FPS)
   Tac gia: mamungthoi-ctrl (https://github.com/mamungthoi-ctrl/FaceLock-AI)
 ====================================================================
 

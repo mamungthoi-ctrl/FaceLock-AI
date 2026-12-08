@@ -2,6 +2,30 @@
 
 from __future__ import annotations
 
+from PySide6.QtGui import QColor, QPalette
+
+
+def apply_dark_theme(app) -> None:
+    """Apply cohesive macOS 26 Tahoe dark Fusion palette + stylesheet (crisp arrows & tabs!)."""
+    app.setStyle("Fusion")
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window, QColor("#0B0C10"))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor("#F5F5F7"))
+    pal.setColor(QPalette.ColorRole.Base, QColor("#14161D"))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor("#1A1D26"))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#1A1D26"))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#F5F5F7"))
+    pal.setColor(QPalette.ColorRole.Text, QColor("#F5F5F7"))
+    pal.setColor(QPalette.ColorRole.Button, QColor("#1E212C"))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor("#F5F5F7"))
+    pal.setColor(QPalette.ColorRole.BrightText, QColor("#FFFFFF"))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor("#0A84FF"))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(235, 235, 245, 110))
+    app.setPalette(pal)
+    app.setStyleSheet(APP_STYLESHEET)
+
+
 APP_STYLESHEET = """
 QMainWindow, QDialog {
     background-color: #0B0C10;
@@ -91,6 +115,17 @@ QLineEdit, QComboBox, QSpinBox {
     padding: 6px 10px;
 }
 
+QComboBox QAbstractItemView {
+    background-color: #1A1D26;
+    color: #F5F5F7;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    selection-background-color: #0A84FF;
+    selection-color: #FFFFFF;
+    outline: none;
+    padding: 4px;
+}
+
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
     border-color: #0A84FF;
 }
@@ -154,6 +189,10 @@ QTabWidget::pane {
     background-color: #111319;
     border-radius: 14px;
     top: -1px;
+}
+
+QTabBar {
+    background-color: #0B0C10;
 }
 
 QTabBar::tab {

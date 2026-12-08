@@ -172,12 +172,15 @@ def step_apple_spring(
     tgt: float,
     dt: float,
     preset: SpringPreset = APPLE_SPRING_SNAPPY,
+    *,
+    snap_eps: float = 0.16,
+    vel_eps: float = 0.9,
 ) -> tuple[float, float]:
     """Framerate-independent semi-implicit Euler spring integration (165+ FPS crisp)."""
     acc = (tgt - cur) * preset.stiffness - vel * preset.damping
     vel += acc * dt
     cur += vel * dt
-    if abs(tgt - cur) < 0.16 and abs(vel) < 0.9:
+    if abs(tgt - cur) < snap_eps and abs(vel) < vel_eps:
         return tgt, 0.0
     return cur, vel
 
@@ -589,9 +592,11 @@ class AppleToggleSwitch(QAbstractButton):
         dt = max(0.001, min(0.03, now - self._last_t))
         self._last_t = now
         tgt = 1.0 if self.isChecked() else 0.0
-        self._pos, self._vel = step_apple_spring(self._pos, self._vel, tgt, dt, APPLE_SPRING_SNAPPY)
+        self._pos, self._vel = step_apple_spring(
+            self._pos, self._vel, tgt, dt, APPLE_SPRING_SNAPPY, snap_eps=0.002, vel_eps=0.015
+        )
         self._pos = max(0.0, min(1.0, self._pos))
-        if abs(self._pos - tgt) < 0.004 and abs(self._vel) < 0.02:
+        if abs(self._pos - tgt) < 0.003 and abs(self._vel) < 0.02:
             self._pos = tgt
             self._vel = 0.0
             self._timer.stop()
@@ -672,6 +677,16 @@ class AppleToggleRow(QWidget):
 
         lay.addLayout(text_col, 1)
         lay.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            if not self.switch.geometry().contains(pos) and self.rect().contains(pos):
+                self.switch.toggle()
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
 
     def isChecked(self) -> bool:  # noqa: N802
         return self.switch.isChecked()

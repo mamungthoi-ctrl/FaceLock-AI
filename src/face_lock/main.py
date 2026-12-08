@@ -16,7 +16,7 @@ from .config import load_config
 from .security import enable_dpi_awareness
 from .system_events import SingleInstanceGuard
 from .ui.main_window import MainWindow
-from .ui.theme import APP_STYLESHEET
+from .ui.theme import apply_dark_theme
 
 
 def _stop_old_gui_instances() -> None:
@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("FaceLock AI")
     app.setQuitOnLastWindowClosed(False)
-    app.setStyleSheet(APP_STYLESHEET)
+    apply_dark_theme(app)
 
     is_startup = "--startup" in args
     replace_existing = ("--replace" in args) or (not is_startup)

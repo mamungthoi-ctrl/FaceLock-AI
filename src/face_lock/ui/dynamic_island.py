@@ -402,6 +402,12 @@ class DynamicIslandWindow(QWidget):
         was_hidden = not self.isVisible() or self._state == IslandState.HIDDEN
         self._state = new_state
         self._tgt_w, self._tgt_h, self._tgt_r = _STATE_DIMS[new_state]
+        if new_state == IslandState.ALERT:
+            est_w = max(len(self._alert_text) * 8.2, len(self._alert_sub) * 6.8) + 76.0
+            self._tgt_w = max(332.0, min(float(self.CANVAS_W - 20), est_w))
+        elif new_state == IslandState.VERIFIED:
+            est_w = (len(self._verified_title) + len(self._verified_sub)) * 7.6 + 84.0
+            self._tgt_w = max(284.0, min(float(self.CANVAS_W - 20), est_w))
 
         if new_state == IslandState.HIDDEN:
             self._spring = APPLE_SPRING_SMOOTH
@@ -1141,10 +1147,12 @@ class DynamicIslandWindow(QWidget):
 
         p.setFont(apple_font(9.2, QFont.Weight.Normal, tracking=0.05))
         p.setPen(AppleColors.LABEL_SECONDARY)
+        sub_w = max(40.0, ir.width() - (60.0 + title_w))
+        sub_txt = p.fontMetrics().elidedText(f"•  {self._verified_sub}", Qt.TextElideMode.ElideRight, int(sub_w))
         p.drawText(
-            QRectF(ir.left() + 45.0 + title_w + 7.0, ir.top(), ir.width() - (60.0 + title_w), ir.height()),
+            QRectF(ir.left() + 45.0 + title_w + 7.0, ir.top(), sub_w, ir.height()),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            f"•  {self._verified_sub}",
+            sub_txt,
         )
 
     def _paint_attention(self, p: QPainter, ir: QRectF) -> None:
@@ -1162,19 +1170,22 @@ class DynamicIslandWindow(QWidget):
         cy = ir.center().y()
         draw_sf_alert_badge(p, ir.left() + 26.0, cy, 11.5)
         if self._alert_sub:
+            txt_w = max(60.0, ir.width() - 60.0)
             p.setFont(apple_font(9.4, QFont.Weight.DemiBold, tracking=0.06))
             p.setPen(AppleColors.LABEL_PRIMARY)
+            t1 = p.fontMetrics().elidedText(self._alert_text, Qt.TextElideMode.ElideRight, int(txt_w))
             p.drawText(
-                QRectF(ir.left() + 47.0, ir.top() + 9.0, ir.width() - 60.0, 19.0),
+                QRectF(ir.left() + 47.0, ir.top() + 9.0, txt_w, 19.0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                self._alert_text,
+                t1,
             )
             p.setFont(apple_font(8.3, QFont.Weight.Normal, tracking=0.06))
             p.setPen(AppleColors.LABEL_SECONDARY)
+            t2 = p.fontMetrics().elidedText(self._alert_sub, Qt.TextElideMode.ElideRight, int(txt_w))
             p.drawText(
-                QRectF(ir.left() + 47.0, ir.top() + 29.0, ir.width() - 60.0, 17.0),
+                QRectF(ir.left() + 47.0, ir.top() + 29.0, txt_w, 17.0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                self._alert_sub,
+                t2,
             )
         else:
             p.setFont(apple_font(9.2, QFont.Weight.DemiBold, tracking=0.08))

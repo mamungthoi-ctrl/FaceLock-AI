@@ -500,6 +500,14 @@ class PrivacyGuardTracker:
     def is_alert_active(self) -> bool:
         return self._active
 
+    @property
+    def is_confirming(self) -> bool:
+        return self._first_peeker_ts is not None
+
+    @property
+    def _peeker_since(self) -> float | None:
+        return self._first_peeker_ts
+
     def update(self, analysis: PrivacyGuardAnalysis, now: float | None = None) -> tuple[str, str]:
         """Feed one privacy-guard frame.
 

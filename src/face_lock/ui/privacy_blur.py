@@ -19,6 +19,7 @@ import ctypes
 from ctypes import wintypes
 import math
 import time
+import winreg
 
 import cv2
 import numpy as np
@@ -83,6 +84,44 @@ class _WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
     ]
 
 
+def is_windows_transparency_enabled() -> bool:
+    """Check whether Windows 10/11 Transparency Effects are enabled for DWM Live Acrylic."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as k:
+            val, _ = winreg.QueryValueEx(k, "EnableTransparency")
+            return bool(int(val))
+    except Exception:
+        return True
+
+
+def _get_user32():
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    if hasattr(u32, "SetWindowCompositionAttribute"):
+        u32.SetWindowCompositionAttribute.argtypes = (
+            wintypes.HWND,
+            ctypes.POINTER(_WINDOWCOMPOSITIONATTRIBDATA),
+        )
+        u32.SetWindowCompositionAttribute.restype = wintypes.BOOL
+    if hasattr(u32, "GetWindowLongPtrW"):
+        u32.GetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
+        u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u32.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+        u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    else:
+        u32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+        u32.GetWindowLongW.restype = ctypes.c_long
+        u32.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_long)
+        u32.SetWindowLongW.restype = ctypes.c_long
+    return u32
+
+
+_U32 = None
+_DWM = None
+
+
 def apply_win32_dwm_acrylic(
     hwnd: int,
     *,
@@ -90,28 +129,34 @@ def apply_win32_dwm_acrylic(
     tint_alpha: int = 88,
     rounded: bool = False,
 ) -> bool:
-    """Enable native Windows 10/11 GPU Live Acrylic BlurBehind on a top-level HWND."""
+    """Enable native Windows 10/11 GPU Live Acrylic BlurBehind on a top-level HWND.
+
+    CRITICAL: Never combine with Qt setWindowOpacity() < 1.0 on Windows 11, because
+    SetLayeredWindowAttributes disables DWM Gaussian blur on WA_TranslucentBackground HWNDs.
+    """
+    global _U32, _DWM
     if not hwnd:
         return False
     try:
-        u32 = ctypes.windll.user32
-        if not hasattr(u32, "SetWindowCompositionAttribute"):
+        if _U32 is None:
+            _U32 = _get_user32()
+        if not hasattr(_U32, "SetWindowCompositionAttribute"):
             return False
 
-        if mode == "s26_blackout":
+        if mode in ("s26_blackout", "disabled"):
             state = _ACCENT_DISABLED
             grad = 0x00000000
         elif mode == "frosted_dim":
             state = _ACCENT_ENABLE_ACRYLICBLURBEHIND
-            # Cool obsidian-sapphire velvet acrylic
+            # Cool obsidian-sapphire velvet acrylic (AABBGGRR)
             a = max(48, min(215, int(tint_alpha)))
-            grad = (a << 24) | (0x18 << 16) | (0x12 << 8) | 0x0E
+            grad = (a << 24) | (0x1B << 16) | (0x14 << 8) | 0x10
         else:
             # "apple_acrylic": luminous Apple UltraThinMaterial frosted glass!
             state = _ACCENT_ENABLE_ACRYLICBLURBEHIND
-            a = max(24, min(168, int(tint_alpha)))
-            # Cool airy frost tint (AABBGGRR): subtle silver-slate luminance, never muddy!
-            grad = (a << 24) | (0x26 << 16) | (0x20 << 8) | 0x1C
+            a = max(24, min(176, int(tint_alpha)))
+            # Cool airy frost silver-slate luminance (AABBGGRR), never muddy!
+            grad = (a << 24) | (0x34 << 16) | (0x2D << 8) | 0x28
 
         policy = _ACCENT_POLICY(AccentState=state, AccentFlags=2, GradientColor=grad, AnimationId=0)
         data = _WINDOWCOMPOSITIONATTRIBDATA(
@@ -119,33 +164,42 @@ def apply_win32_dwm_acrylic(
             Data=ctypes.cast(ctypes.byref(policy), ctypes.c_void_p),
             SizeOfData=ctypes.sizeof(policy),
         )
-        ok = bool(u32.SetWindowCompositionAttribute(wintypes.HWND(hwnd), ctypes.byref(data)))
+        ok = bool(_U32.SetWindowCompositionAttribute(wintypes.HWND(hwnd), ctypes.byref(data)))
 
-        if rounded:
-            try:
-                dwm = ctypes.windll.dwmapi
-                pref = ctypes.c_int(_DWMWCP_ROUND)
-                dwm.DwmSetWindowAttribute(
-                    wintypes.HWND(hwnd),
-                    ctypes.c_uint(_DWMWA_WINDOW_CORNER_PREFERENCE),
-                    ctypes.byref(pref),
-                    ctypes.sizeof(pref),
+        try:
+            if _DWM is None:
+                _DWM = ctypes.WinDLL("dwmapi", use_last_error=True)
+                _DWM.DwmSetWindowAttribute.argtypes = (
+                    wintypes.HWND,
+                    wintypes.DWORD,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
                 )
-            except Exception:
-                pass
+                _DWM.DwmSetWindowAttribute.restype = ctypes.c_long
+            pref = ctypes.c_int(_DWMWCP_ROUND if rounded else 1)  # 1 = DWMWCP_DONOTROUND
+            _DWM.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                wintypes.DWORD(_DWMWA_WINDOW_CORNER_PREFERENCE),
+                ctypes.byref(pref),
+                ctypes.sizeof(pref),
+            )
+        except Exception:
+            pass
         return ok
     except Exception:
         return False
 
 
 def set_win32_click_through(hwnd: int, click_through: bool) -> None:
-    """Toggle WS_EX_TRANSPARENT cleanly so progressive/zone blur never blocks user clicks."""
+    """Toggle WS_EX_TRANSPARENT cleanly with proper 64-bit Win32 pointer signatures."""
+    global _U32
     if not hwnd:
         return
     try:
-        u32 = ctypes.windll.user32
-        get_wl = u32.GetWindowLongPtrW if hasattr(u32, "GetWindowLongPtrW") else u32.GetWindowLongW
-        set_wl = u32.SetWindowLongPtrW if hasattr(u32, "SetWindowLongPtrW") else u32.SetWindowLongW
+        if _U32 is None:
+            _U32 = _get_user32()
+        get_wl = _U32.GetWindowLongPtrW if hasattr(_U32, "GetWindowLongPtrW") else _U32.GetWindowLongW
+        set_wl = _U32.SetWindowLongPtrW if hasattr(_U32, "SetWindowLongPtrW") else _U32.SetWindowLongW
         style = int(get_wl(wintypes.HWND(hwnd), _GWL_EXSTYLE))
         if click_through:
             new_style = style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT
@@ -254,11 +308,20 @@ def capture_apple_frosted_screen(
     screen,
     intensity_pct: int = 85,
     style: str = "apple_acrylic",
+    crop_rect: tuple[int, int, int, int] | None = None,
 ) -> QPixmap | None:
     if screen is None:
         return None
     try:
-        pm = screen.grabWindow(0)
+        if crop_rect is not None:
+            geo = screen.geometry()
+            lx = max(0, int(crop_rect[0]) - geo.x())
+            ly = max(0, int(crop_rect[1]) - geo.y())
+            lw = max(32, int(crop_rect[2]))
+            lh = max(32, int(crop_rect[3]))
+            pm = screen.grabWindow(0, lx, ly, lw, lh)
+        else:
+            pm = screen.grabWindow(0)
         if pm.isNull():
             return None
         qimg = pm.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
@@ -372,6 +435,8 @@ class ApplePrivacyBlurScreen(QWidget):
         self._preview_mode: bool = False
         self._edit_zone_mode: bool = False
         self._use_live_acrylic: bool = False
+        self._dwm_applied_sig: tuple | None = None
+        self._click_through_applied: bool | None = None
         self._backdrop: QPixmap | None = None
 
         # 165 FPS Apple Spring continuous intensity [0.0 .. 1.0]
@@ -400,8 +465,10 @@ class ApplePrivacyBlurScreen(QWidget):
             self.setGeometry(0, 0, 1280, 720)
 
         self._bottom_pill: QWidget | None = None
+        self._zone_save_btn: QPushButton | None = None
         if is_primary:
             self._build_subtle_bottom_pill()
+            self._build_zone_save_button()
 
         self._anim = QTimer(self)
         self._anim.setTimerType(Qt.TimerType.PreciseTimer)
@@ -453,26 +520,47 @@ class ApplePrivacyBlurScreen(QWidget):
         lay.addWidget(self._btn_lock)
         self._bottom_pill.hide()
 
+    def _build_zone_save_button(self) -> None:
+        """Crisp floating save pill inside Zone Editor so user can NEVER get trapped."""
+        self._zone_save_btn = QPushButton("✓ Lưu vùng (Esc)", self)
+        self._zone_save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._zone_save_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #0A84FF;
+                color: #FFFFFF;
+                border: 1px solid rgba(255, 255, 255, 70);
+                border-radius: 14px;
+                padding: 4px 16px;
+                font-family: "Segoe UI", sans-serif;
+                font-size: 11.5px;
+                font-weight: 700;
+            }
+            QPushButton:hover {
+                background-color: #2997FF;
+            }
+            """
+        )
+        self._zone_save_btn.clicked.connect(self.snooze_requested.emit)
+        self._zone_save_btn.hide()
+
     def _layout_pill(self) -> None:
-        if self._bottom_pill is None:
-            return
-        pw = 248
-        px = max(8, int((self.width() - pw) * 0.5))
-        py = max(12, self.height() - 56)
-        self._bottom_pill.setGeometry(px, py, pw, 30)
+        if self._bottom_pill is not None:
+            pw = 248
+            px = max(8, int((self.width() - pw) * 0.5))
+            py = max(12, self.height() - 56)
+            self._bottom_pill.setGeometry(px, py, pw, 30)
+        if self._zone_save_btn is not None:
+            bw = min(148, max(108, self.width() - 36))
+            bx = max(8, int((self.width() - bw) * 0.5))
+            by = max(10, self.height() - 44)
+            self._zone_save_btn.setGeometry(bx, by, bw, 28)
 
     def _apply_shape_mask(self) -> None:
-        if self._shape == "fullscreen":
-            self.clearMask()
-            return
-        rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
-        if self._shape == "zone_circle":
-            path = QPainterPath()
-            path.addEllipse(rect)
-            self.setMask(QRegion(path.toFillPolygon().toPolygon()))
-        else:
-            path = continuous_squircle_path(rect, 28.0)
-            self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+        # Never call setMask() on Live GPU Acrylic rect/square windows — Windows 11 native
+        # DWMWA_WINDOW_CORNER_PREFERENCE provides silky anti-aliased rounded corners without
+        # square outer-border artifacts; circle & optical zones use clean QPainterPath clip!
+        self.clearMask()
 
     def configure_visual(
         self,
@@ -498,6 +586,50 @@ class ApplePrivacyBlurScreen(QWidget):
         self._apply_shape_mask()
         self._layout_pill()
 
+    def _wants_live_dwm_acrylic(self) -> bool:
+        """Use native Windows 11 GPU Live Acrylic for fullscreen/rect/square frosted glass."""
+        if QApplication.platformName().lower() not in ("windows", "direct2d"):
+            return False
+        if self._style not in ("apple_acrylic", "frosted_dim"):
+            return False
+        # Circular zones use anti-aliased optical frosted clipping (DWM has no circular corner mode)
+        if self._shape == "zone_circle":
+            return False
+        # While actively dragging/resizing a zone, pause DWM Acrylic so move() stays silky 165 FPS
+        if self._drag_offset is not None or self._resizing:
+            return False
+        return is_windows_transparency_enabled()
+
+    def _sync_dwm_material(self, level: float, force: bool = False) -> None:
+        if QApplication.platformName().lower() not in ("windows", "direct2d"):
+            self._use_live_acrylic = False
+            return
+        hwnd = int(self.winId())
+        if not hwnd:
+            return
+        if self._wants_live_dwm_acrylic():
+            base_a = 42.0 + (self._intensity_pct - 35) * 1.45
+            # Quantize to 6-step buckets so progressive gaze changes stay ultra-smooth without DWM spam
+            raw_a = max(24, min(185, int(round(base_a * max(0.25, level)))))
+            tint_a = int(round(raw_a / 6.0) * 6)
+            rounded = self._shape != "fullscreen"
+            sig = (self._style, tint_a, rounded)
+            if force or sig != self._dwm_applied_sig:
+                ok = apply_win32_dwm_acrylic(
+                    hwnd,
+                    mode=self._style,
+                    tint_alpha=tint_a,
+                    rounded=rounded,
+                )
+                self._use_live_acrylic = ok
+                self._dwm_applied_sig = sig if ok else None
+        else:
+            sig = ("disabled", 0, False)
+            if force or sig != self._dwm_applied_sig:
+                apply_win32_dwm_acrylic(hwnd, mode="disabled", rounded=False)
+                self._dwm_applied_sig = sig
+            self._use_live_acrylic = False
+
     def set_privacy_level(
         self,
         level: float,
@@ -516,49 +648,53 @@ class ApplePrivacyBlurScreen(QWidget):
 
         want_visible = self._tgt_level > 0.015 or edit_zone
         if want_visible:
+            need_optical = not self._wants_live_dwm_acrylic() and self._style != "s26_blackout"
             if not self.isVisible():
-                # Try native Windows 10/11 GPU Live Acrylic first (real-time, zero frozen screenshot!)
-                is_live_platform = QApplication.platformName().lower() in ("windows", "direct2d")
+                self._dwm_applied_sig = None
+                self._click_through_applied = None
                 self._use_live_acrylic = False
                 self._backdrop = None
-                if not is_live_platform and self._shape == "fullscreen":
-                    self._backdrop = capture_apple_frosted_screen(
-                        self._screen, intensity_pct=self._intensity_pct, style=self._style
+                if need_optical:
+                    crop = (
+                        (self.x(), self.y(), self.width(), self.height())
+                        if self._shape != "fullscreen"
+                        else None
                     )
-                self.setWindowOpacity(max(0.02, self._cur_level))
+                    self._backdrop = capture_apple_frosted_screen(
+                        self._screen,
+                        intensity_pct=self._intensity_pct,
+                        style=self._style,
+                        crop_rect=crop,
+                    )
+                # CRITICAL: ALWAYS keep windowOpacity == 1.0 so Windows 11 DWM Acrylic blur works!
+                self.setWindowOpacity(1.0)
                 self.show()
-                hwnd = int(self.winId())
-                if is_live_platform and self._style in ("apple_acrylic", "frosted_dim"):
-                    tint_a = int(38 + (self._intensity_pct - 35) * 1.45)
-                    self._use_live_acrylic = apply_win32_dwm_acrylic(
-                        hwnd,
-                        mode=self._style,
-                        tint_alpha=tint_a,
-                        rounded=(self._shape != "fullscreen"),
-                    )
-                elif is_live_platform:
-                    apply_win32_dwm_acrylic(hwnd, mode="s26_blackout", rounded=(self._shape != "fullscreen"))
-                if not self._use_live_acrylic and self._backdrop is None and self._shape == "fullscreen":
+                self._sync_dwm_material(max(0.35, self._tgt_level), force=True)
+                if not self._use_live_acrylic and self._backdrop is None and self._style != "s26_blackout":
                     self.hide()
+                    crop = (
+                        (self.x(), self.y(), self.width(), self.height())
+                        if self._shape != "fullscreen"
+                        else None
+                    )
                     self._backdrop = capture_apple_frosted_screen(
-                        self._screen, intensity_pct=self._intensity_pct, style=self._style
+                        self._screen,
+                        intensity_pct=self._intensity_pct,
+                        style=self._style,
+                        crop_rect=crop,
                     )
                     self.show()
                 self._apply_shape_mask()
                 self._layout_pill()
             else:
-                hwnd = int(self.winId())
-                if QApplication.platformName().lower() in ("windows", "direct2d"):
-                    tint_a = int(38 + (self._intensity_pct - 35) * 1.45)
-                    self._use_live_acrylic = apply_win32_dwm_acrylic(
-                        hwnd,
-                        mode=self._style,
-                        tint_alpha=tint_a,
-                        rounded=(self._shape != "fullscreen"),
-                    )
+                self._sync_dwm_material(max(0.25, self._cur_level), force=False)
 
-            set_win32_click_through(int(self.winId()), click_through and not edit_zone and not show_controls)
-            self.raise_()
+            want_ct = bool(click_through and not edit_zone and not show_controls)
+            if want_ct != self._click_through_applied:
+                set_win32_click_through(int(self.winId()), want_ct)
+                self._click_through_applied = want_ct
+            if not self.isVisible() or show_controls or edit_zone:
+                self.raise_()
             if self._is_primary and (show_controls or edit_zone):
                 self.activateWindow()
 
@@ -566,7 +702,9 @@ class ApplePrivacyBlurScreen(QWidget):
             self._bottom_pill.setVisible(
                 self._is_primary and show_controls and not edit_zone and self._shape == "fullscreen"
             )
-            self._layout_pill()
+        if self._zone_save_btn is not None:
+            self._zone_save_btn.setVisible(self._is_primary and edit_zone)
+        self._layout_pill()
 
         self._last_t = time.perf_counter()
         if not self._anim.isActive() and (want_visible or self.isVisible()):
@@ -582,9 +720,13 @@ class ApplePrivacyBlurScreen(QWidget):
         self._tgt_level = 0.0
         if self._bottom_pill is not None:
             self._bottom_pill.hide()
+        if self._zone_save_btn is not None:
+            self._zone_save_btn.hide()
         if immediate:
             self._cur_level = 0.0
             self._vel_level = 0.0
+            self._dwm_applied_sig = None
+            self._click_through_applied = None
             self._anim.stop()
             self.hide()
             self._backdrop = None
@@ -604,6 +746,8 @@ class ApplePrivacyBlurScreen(QWidget):
                 self._resize_origin_size = (self.width(), self.height())
             else:
                 self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            # Pause DWM Acrylic while dragging so move/resize runs at silky 165 FPS!
+            self._sync_dwm_material(0.85, force=True)
             event.accept()
             return
         super().mousePressEvent(event)
@@ -618,7 +762,7 @@ class ApplePrivacyBlurScreen(QWidget):
                     side = max(220, max(nw, nh))
                     nw, nh = side, side
                 self.resize(nw, nh)
-                self._apply_shape_mask()
+                self._layout_pill()
                 self.update()
                 event.accept()
                 return
@@ -634,7 +778,10 @@ class ApplePrivacyBlurScreen(QWidget):
             self._resizing = False
             self._resize_origin_pos = None
             g = self.geometry()
+            self._sync_dwm_material(0.85, force=True)
+            self._layout_pill()
             self.zone_geometry_changed.emit(g.x(), g.y(), g.width(), g.height())
+            self.update()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -654,26 +801,31 @@ class ApplePrivacyBlurScreen(QWidget):
 
         preset = _SPRING_PRIVACY if self._tgt_level >= self._cur_level else _SPRING_RELEASE
         self._cur_level, self._vel_level = step_apple_spring(
-            self._cur_level, self._vel_level, self._tgt_level, dt, preset
+            self._cur_level,
+            self._vel_level,
+            self._tgt_level,
+            dt,
+            preset,
+            snap_eps=0.002,
+            vel_eps=0.015,
         )
         self._cur_level = max(0.0, min(1.0, self._cur_level))
 
         if self._tgt_level <= 0.008 and self._cur_level <= 0.015:
             self._cur_level = 0.0
             self._vel_level = 0.0
+            self._dwm_applied_sig = None
+            self._click_through_applied = None
             self._anim.stop()
             self.hide()
             self._backdrop = None
             return
 
-        # Hardware-accelerated GPU compositor opacity fade (0% CPU blur cost!)
-        if self._use_live_acrylic or self._style == "s26_blackout":
-            max_op = 0.96 if self._style == "s26_blackout" else (0.78 + 0.21 * ((self._intensity_pct - 35) / 65.0))
-            self.setWindowOpacity(max(0.02, min(1.0, self._cur_level * max_op)))
-        else:
-            self.setWindowOpacity(1.0)
+        # Keep windowOpacity == 1.0 ALWAYS so Windows 11 DWM Acrylic blur stays 100% real!
+        if self._use_live_acrylic:
+            self._sync_dwm_material(self._cur_level, force=False)
 
-        if abs(self._cur_level - self._tgt_level) < 0.004 and abs(self._vel_level) < 0.02:
+        if abs(self._cur_level - self._tgt_level) < 0.003 and abs(self._vel_level) < 0.02:
             self._cur_level = self._tgt_level
             self._vel_level = 0.0
             if not self._is_primary and not self._edit_zone_mode:
@@ -696,29 +848,28 @@ class ApplePrivacyBlurScreen(QWidget):
         # Clip cleanly for floating Privacy Zones (Rect / Square / Circle)
         if self._shape == "zone_circle":
             clip_path = QPainterPath()
-            clip_path.addEllipse(full.adjusted(0.5, 0.5, -0.5, -0.5))
+            clip_path.addEllipse(full.adjusted(1.0, 1.0, -1.0, -1.0))
             p.setClipPath(clip_path)
-        elif self._shape != "fullscreen":
-            clip_path = continuous_squircle_path(full.adjusted(0.5, 0.5, -0.5, -0.5), 28.0)
+        elif self._shape != "fullscreen" and not self._use_live_acrylic:
+            clip_path = continuous_squircle_path(full.adjusted(1.0, 1.0, -1.0, -1.0), 18.0)
             p.setClipPath(clip_path)
         else:
             clip_path = None
 
         # 1. Surface Material (Live GPU Acrylic vs OLED Blackout vs Luminous Optical Frosted)
         if self._use_live_acrylic:
-            # Windows DWM is ALREADY live-blurring the real desktop behind us at 165 FPS!
-            # We only paint a delicate Apple optical specular frost sheen on top (NO mud!).
+            # Windows 11 DWM is ALREADY live-blurring the real desktop behind us at 165 FPS!
+            # Paint ONLY an airy specular frost highlight scaled cleanly by lv (ZERO mud!).
             if self._style == "frosted_dim":
                 veil = QLinearGradient(full.left(), full.top(), full.left(), full.bottom())
-                veil.setColorAt(0.0, QColor(14, 18, 28, int(115 + 65 * frac)))
-                veil.setColorAt(1.0, QColor(6, 8, 14, int(155 + 65 * frac)))
+                veil.setColorAt(0.0, QColor(12, 16, 26, int((75 + 55 * frac) * lv)))
+                veil.setColorAt(1.0, QColor(6, 8, 14, int((115 + 65 * frac) * lv)))
                 p.fillRect(full, veil)
             else:
-                # Apple UltraThinMaterial luminous optical glass sheen
                 sheen = QLinearGradient(full.left(), full.top(), full.right(), full.bottom())
-                sheen.setColorAt(0.0, QColor(255, 255, 255, int(28 + 14 * frac)))
-                sheen.setColorAt(0.45, QColor(210, 225, 255, int(12 + 8 * frac)))
-                sheen.setColorAt(1.0, QColor(16, 20, 32, int(36 + 34 * frac)))
+                sheen.setColorAt(0.0, QColor(255, 255, 255, int((26 + 16 * frac) * lv)))
+                sheen.setColorAt(0.45, QColor(220, 232, 255, int((10 + 8 * frac) * lv)))
+                sheen.setColorAt(1.0, QColor(18, 22, 34, int((24 + 26 * frac) * lv)))
                 p.fillRect(full, sheen)
         elif self._style == "s26_blackout":
             # Galaxy S26 / PrivacyScreen ultra-clean matte OLED blackout
@@ -729,8 +880,9 @@ class ApplePrivacyBlurScreen(QWidget):
             bg.setColorAt(0.0, QColor(7, 9, 15, a_top))
             bg.setColorAt(1.0, QColor(3, 4, 8, a_bot))
             p.fillRect(full, bg)
+            p.setOpacity(1.0)
         else:
-            # Luminous Apple Frosted optical fallback (used offscreen or if DWM Acrylic disabled)
+            # Luminous Apple Frosted optical glass (circle zone, offscreen, drag preview, or no DWM)
             p.setOpacity(lv)
             if self._backdrop is not None and not self._backdrop.isNull():
                 p.drawPixmap(full, self._backdrop, QRectF(self._backdrop.rect()))
@@ -740,28 +892,31 @@ class ApplePrivacyBlurScreen(QWidget):
                 bg.setColorAt(0.5, QColor(24, 30, 46, 228))
                 bg.setColorAt(1.0, QColor(14, 18, 30, 236))
                 p.fillRect(full, bg)
-            # Crisp top-left Apple glass directional sheen
             sheen = QLinearGradient(full.left(), full.top(), full.left(), full.height() * 0.45)
             sheen.setColorAt(0.0, QColor(255, 255, 255, 34))
             sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(full, sheen)
+            p.setOpacity(1.0)
 
-        # 2. Floating Zone specular glass rim + drag/resize handle (Privacy-Display UX!)
-        if clip_path is not None:
+        # 2. Floating Zone border & drag/resize knob
+        if self._shape != "fullscreen":
             p.save()
             p.setClipping(False)
+            border_path = clip_path
+            if border_path is None:
+                border_path = QPainterPath()
+                border_path.addRoundedRect(full.adjusted(1.0, 1.0, -1.0, -1.0), 8.0, 8.0)
             if self._edit_zone_mode:
                 p.setPen(QPen(QColor("#0A84FF"), 2.4, Qt.PenStyle.DashLine))
             else:
                 rim = QLinearGradient(full.left(), full.top(), full.right(), full.bottom())
-                rim.setColorAt(0.0, QColor(255, 255, 255, 130))
-                rim.setColorAt(0.5, QColor(255, 255, 255, 38))
-                rim.setColorAt(1.0, QColor(255, 255, 255, 90))
-                p.setPen(QPen(rim, 1.4))
+                rim.setColorAt(0.0, QColor(255, 255, 255, int(125 * lv)))
+                rim.setColorAt(0.5, QColor(255, 255, 255, int(36 * lv)))
+                rim.setColorAt(1.0, QColor(255, 255, 255, int(88 * lv)))
+                p.setPen(QPen(rim, 1.25))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(clip_path)
+            p.drawPath(border_path)
             if self._edit_zone_mode:
-                # Corner resize knob
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor("#0A84FF"))
                 p.drawEllipse(QPointF(full.right() - 14.0, full.bottom() - 14.0), 6.5, 6.5)
@@ -832,6 +987,10 @@ class ApplePrivacyBlurController(QObject):
     @property
     def is_active(self) -> bool:
         return self._peeker_active or self._preview_active or self._edit_mode or self._gaze_level > 0.02
+
+    @property
+    def is_editing_zone(self) -> bool:
+        return self._edit_mode
 
     def configure(
         self,
