@@ -862,3 +862,174 @@ def test_microsoft_personal_account_vault_and_dialog(tmp_path: Path) -> None:
     assert user == msa_email
     assert pw == msa_pw
     dlg.close()
+
+
+def test_apple_frosted_privacy_blur_diffusion_and_overlay() -> None:
+    import os
+    import cv2
+    from PySide6.QtWidgets import QApplication
+    from face_lock.ui.privacy_blur import ApplePrivacyBlurController, blur_rgb_apple_frosted
+
+    # High-contrast synthetic "private document text" image
+    doc = np.full((360, 640, 3), 240, dtype=np.uint8)
+    for y in range(40, 320, 24):
+        cv2.line(doc, (40, y), (600, y), (15, 20, 30), 3)
+    sharp_before = float(cv2.Laplacian(cv2.cvtColor(doc, cv2.COLOR_RGB2GRAY), cv2.CV_64F).var())
+
+    frosted = blur_rgb_apple_frosted(doc, intensity_pct=85)
+    sharp_after = float(cv2.Laplacian(cv2.cvtColor(frosted, cv2.COLOR_RGB2GRAY), cv2.CV_64F).var())
+    # Apple optical Gaussian blur destroys >95% of fine text edge energy!
+    assert sharp_after < sharp_before * 0.03
+    assert float(np.mean(frosted)) < 180.0
+
+    # Multi-monitor controller smoke test offscreen
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    ctrl = ApplePrivacyBlurController()
+    assert ctrl.engage("Có người nhìn trộm • Bên trái", intensity_pct=85) is True
+    assert ctrl.is_active is True
+    ctrl.update_reason("Có người nhìn trộm • Bên phải")
+    ctrl.disengage(immediate=True)
+    assert ctrl.is_active is False
+    ctrl.close_all()
+
+
+def test_facelock_eye_analytics_and_optional_wink_slide() -> None:
+    from face_lock.smart_control import EyeSample, FaceLockEyeAnalytics
+
+    eng = FaceLockEyeAnalytics(low_blink_bpm=8.0, perclos_warn_pct=25.0, alert_cooldown_sec=30.0)
+
+    # 1) Disabled -> returns disabled snapshot
+    off = eng.update(EyeSample(detected=True), enabled=False, now=1.0)
+    assert off.enabled is False and off.gaze_zone == "Đã tắt"
+
+    # 2) Count 2 natural bilateral blinks -> MUST NOT fire wink slide!
+    t = 10.0
+    for _ in range(2):
+        eng.update(EyeSample(detected=True, blink_left=0.10, blink_right=0.10), enabled=True, wink_slide_enabled=True, now=t)
+        t += 0.15
+        s_b = eng.update(EyeSample(detected=True, blink_left=0.82, blink_right=0.80), enabled=True, wink_slide_enabled=True, now=t)
+        assert s_b.wink_event == ""
+        t += 0.15
+        eng.update(EyeSample(detected=True, blink_left=0.10, blink_right=0.10), enabled=True, wink_slide_enabled=True, now=t)
+        t += 0.8
+
+    snap = eng.update(
+        EyeSample(detected=True, blink_left=0.10, blink_right=0.10, yaw_deg=-14.0, eye_x=-0.10),
+        enabled=True,
+        now=t,
+    )
+    assert snap.total_blinks == 2
+    assert snap.gaze_zone == "Nhìn trái"
+    assert snap.fatigue_level == "Tốt"
+
+    # 3) Intentional right wink (0.28s) -> fires next_slide ONLY when wink_slide_enabled=True
+    eng.update(EyeSample(detected=True, blink_left=0.05, blink_right=0.85), enabled=True, wink_slide_enabled=False, now=t + 1.0)
+    s_no = eng.update(EyeSample(detected=True, blink_left=0.05, blink_right=0.85), enabled=True, wink_slide_enabled=False, now=t + 1.32)
+    assert s_no.wink_event == ""
+
+    eng.update(EyeSample(detected=True, blink_left=0.05, blink_right=0.85), enabled=True, wink_slide_enabled=True, now=t + 2.0)
+    s_yes = eng.update(EyeSample(detected=True, blink_left=0.05, blink_right=0.85), enabled=True, wink_slide_enabled=True, now=t + 2.30)
+    assert s_yes.wink_event == "next_slide"
+
+
+def test_facelock_hand_gestures_air_swipe_media_scroll_and_toggles() -> None:
+    from face_lock.smart_control import (
+        HandGestureObservation,
+        SmartGestureController,
+        VK_LEFT,
+        VK_MEDIA_PLAY_PAUSE,
+        VK_RIGHT,
+        VK_VOLUME_UP,
+        WinBasicInput,
+    )
+
+    cfg = FaceLockConfig()
+    cfg.hand_gestures_enabled = True
+    cfg.gesture_slide_swipe_enabled = True
+    cfg.gesture_media_enabled = True
+    cfg.gesture_scroll_enabled = False
+
+    win = WinBasicInput(dry_run=True)
+    events: list[tuple[str, str]] = []
+    ctrl = SmartGestureController(cfg, win_input=win, on_action=lambda k, t, _s: events.append((k, t)))
+
+    # 1) Open-palm wave RIGHT -> VK_RIGHT (Next slide)
+    for i, x in enumerate((0.25, 0.34, 0.44, 0.54, 0.63)):
+        ctrl.process_hand(HandGestureObservation(detected=True, pose="open_palm", palm_cx=x, palm_cy=0.50), now=1.0 + i * 0.05)
+    assert ("tap_key", VK_RIGHT) in win.recorded
+
+    # 2) Open-palm wave LEFT -> VK_LEFT (Prev slide)
+    win.recorded.clear()
+    for i, x in enumerate((0.72, 0.62, 0.52, 0.42, 0.33)):
+        ctrl.process_hand(HandGestureObservation(detected=True, pose="open_palm", palm_cx=x, palm_cy=0.50), now=2.2 + i * 0.05)
+    assert ("tap_key", VK_LEFT) in win.recorded
+
+    # 3) Invert direction -> wave LEFT triggers VK_RIGHT!
+    win.recorded.clear()
+    cfg.gesture_slide_invert = True
+    for i, x in enumerate((0.72, 0.62, 0.52, 0.42, 0.33)):
+        ctrl.process_hand(HandGestureObservation(detected=True, pose="open_palm", palm_cx=x, palm_cy=0.50), now=3.4 + i * 0.05)
+    assert ("tap_key", VK_RIGHT) in win.recorded
+
+    # 4) Toggle slide swipe OFF -> ZERO slide keys!
+    win.recorded.clear()
+    cfg.gesture_slide_swipe_enabled = False
+    for i, x in enumerate((0.25, 0.35, 0.45, 0.55, 0.65)):
+        ctrl.process_hand(HandGestureObservation(detected=True, pose="open_palm", palm_cx=x, palm_cy=0.50), now=4.5 + i * 0.05)
+    assert not win.recorded
+
+    # 5) Steady open palm hold (0.75s) -> Play/Pause; Thumb up (0.45s) -> Volume Up
+    win.recorded.clear()
+    ctrl.process_hand(HandGestureObservation(detected=True, pose="open_palm", palm_cx=0.50, palm_cy=0.50), now=6.0)
+    ctrl.process_hand(HandGestureObservation(detected=True, pose="open_palm", palm_cx=0.51, palm_cy=0.50), now=6.78)
+    assert ("tap_key", VK_MEDIA_PLAY_PAUSE) in win.recorded
+
+    win.recorded.clear()
+    ctrl.process_hand(HandGestureObservation(detected=True, pose="thumb_up"), now=8.0)
+    ctrl.process_hand(HandGestureObservation(detected=True, pose="thumb_up"), now=8.48)
+    assert ("tap_key", VK_VOLUME_UP) in win.recorded
+
+    # 6) 2-finger scroll OFF by default -> no scroll; toggle ON -> scrolls cleanly!
+    win.recorded.clear()
+    ctrl.process_hand(HandGestureObservation(detected=True, pose="two_fingers", cursor_y=0.55), now=9.0)
+    ctrl.process_hand(HandGestureObservation(detected=True, pose="two_fingers", cursor_y=0.45), now=9.25)
+    assert not win.recorded
+
+    cfg.gesture_scroll_enabled = True
+    ctrl.process_hand(HandGestureObservation(detected=True, pose="two_fingers", cursor_y=0.55), now=10.0)
+    ctrl.process_hand(HandGestureObservation(detected=True, pose="two_fingers", cursor_y=0.55), now=10.20)
+    ctrl.process_hand(HandGestureObservation(detected=True, pose="two_fingers", cursor_y=0.42), now=10.28)
+    assert any(r[0] == "scroll" and r[1] > 0 for r in win.recorded)
+
+    # 7) Master switch OFF silences EVERYTHING
+    win.recorded.clear()
+    cfg.hand_gestures_enabled = False
+    cfg.gesture_slide_swipe_enabled = True
+    for i, x in enumerate((0.25, 0.35, 0.45, 0.55, 0.65)):
+        ctrl.process_hand(HandGestureObservation(detected=True, pose="open_palm", palm_cx=x, palm_cy=0.50), now=11.0 + i * 0.05)
+    assert not win.recorded
+
+
+def test_v140_smart_control_and_blur_toggles_preserve_hmac_seal(tmp_path: Path) -> None:
+    cfg = FaceLockConfig()
+    cfg.set_pin("24680")
+    rng = np.random.default_rng(77)
+    cfg.set_owner_embeddings([normalize_embedding(rng.standard_normal(128)).tolist() for _ in range(3)], "Owner")
+
+    p = tmp_path / "facelock_config.json"
+    vdir = tmp_path / "vault"
+    key = b"S" * 32
+    save_config(cfg, p, seal_key=key, vault_dir=vdir)
+    loaded = load_config(p)
+    assert verify_config_integrity(loaded, key=key, vault_dir=vdir) == (True, "valid")
+
+    # Toggling any Smart Control or Apple Privacy Blur option must preserve biometric seal!
+    loaded.privacy_blur_enabled = False
+    loaded.privacy_blur_intensity = 95
+    loaded.eye_analytics_enabled = True
+    loaded.hand_gestures_enabled = True
+    loaded.gesture_slide_swipe_enabled = False
+    loaded.gesture_scroll_enabled = True
+    assert verify_config_integrity(loaded, key=key, vault_dir=vdir) == (True, "valid")

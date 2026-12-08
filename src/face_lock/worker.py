@@ -26,13 +26,20 @@ from .face_engine import (
     LivenessSession,
     PrivacyGuardTracker,
 )
-from .security import is_ctrl_alt_l_pressed, is_ctrl_alt_p_pressed
+from .security import is_ctrl_alt_g_pressed, is_ctrl_alt_l_pressed, is_ctrl_alt_p_pressed
+from .smart_control import (
+    EyeAnalyticsSnapshot,
+    FaceLockEyeAnalytics,
+    HandGestureTracker,
+    SmartGestureController,
+)
 from .system_events import get_system_idle_seconds
 
 
 class WorkerMode(str, Enum):
     SLEEP = "sleep"                  # Camera OFF (normal desktop work — 0% camera usage)
     PRIVACY_GUARD = "privacy_guard"  # Lightweight ~4.5 FPS anti-shoulder-surfing guard (opt-in!)
+    SMART_ASSIST = "smart_assist"    # Active Eye Analytics / Hand Gestures / Slide Swipe (+ optional Privacy Guard)
     PREVIEW = "preview"              # Camera ON only when user explicitly tests camera
     ENROLL = "enroll"                # Camera ON during 5-angle owner enrollment
     LOCKED_SCAN = "locked_scan"      # Camera ON for short FaceID burst (e.g. 10s) -> auto-sleep!
@@ -63,8 +70,11 @@ class FaceLockWorker(QThread):
     peeker_detected = Signal(str, str, int)   # (reason, snapshot_path, num_faces)
     peeker_updated = Signal(str)              # (updated_reason)
     peeker_cleared = Signal()                 # peeker walked away -> auto-hide alert
+    eye_analytics_updated = Signal(object)    # EyeAnalyticsSnapshot
+    smart_action_triggered = Signal(str, str, str)  # (action_key, title, subtitle)
     lock_hotkey_pressed = Signal()            # global Ctrl+Alt+L
     privacy_guard_hotkey_pressed = Signal()   # global Ctrl+Alt+P
+    smart_gestures_hotkey_pressed = Signal()  # global Ctrl+Alt+G
     error_occurred = Signal(str)
     status_message = Signal(str)
 
@@ -78,13 +88,21 @@ class FaceLockWorker(QThread):
         self._camera_restart = False
         self._prev_hotkey = False
         self._prev_pg_hotkey = False
+        self._prev_gest_hotkey = False
 
         self._liveness = LivenessSession(config.liveness_mode)
         self._pg_tracker = PrivacyGuardTracker(
             confirm_delay_sec=max(0.25, config.privacy_guard_delay_ms / 1000.0)
         )
+        self._eye_analytics = FaceLockEyeAnalytics()
+        self._gesture_ctrl = SmartGestureController(
+            config=config,
+            on_action=self._on_smart_action,
+        )
         self._last_pg_reason: str = ""
         self._last_pg_id_check_ts: float = 0.0
+        self._last_pg_run_ts: float = 0.0
+        self._last_eye_emit_ts: float = 0.0
         self._last_peeker_save_ts: float = -100.0
         self._scan_deadline: float = 0.0
         self._peek_deadline: float = 0.0
@@ -128,6 +146,9 @@ class FaceLockWorker(QThread):
             self._pg_tracker.confirm_delay_sec = max(
                 0.25, float(self.config.privacy_guard_delay_ms) / 1000.0
             )
+
+    def _on_smart_action(self, key: str, title: str, subtitle: str) -> None:
+        self.smart_action_triggered.emit(key, title, subtitle)
 
     def _save_peeker_snapshot(
         self, frame_bgr: np.ndarray, peeker_bbox: tuple[int, int, int, int], reason: str
@@ -205,6 +226,7 @@ class FaceLockWorker(QThread):
     def run(self) -> None:
         engine: BiometricFaceEngine | None = None
         camera: FaceCamera | None = None
+        hand_tracker: HandGestureTracker | None = None
 
         try:
             self.status_message.emit(
@@ -246,9 +268,15 @@ class FaceLockWorker(QThread):
                     if pg_hk and not self._prev_pg_hotkey:
                         self.privacy_guard_hotkey_pressed.emit()
                     self._prev_pg_hotkey = pg_hk
+
+                    g_hk = is_ctrl_alt_g_pressed()
+                    if g_hk and not self._prev_gest_hotkey:
+                        self.smart_gestures_hotkey_pressed.emit()
+                    self._prev_gest_hotkey = g_hk
                 else:
                     self._prev_hotkey = False
                     self._prev_pg_hotkey = False
+                    self._prev_gest_hotkey = False
 
                 if changed:
                     self._liveness.mode = self.config.liveness_mode
@@ -257,8 +285,10 @@ class FaceLockWorker(QThread):
                         0.25, float(self.config.privacy_guard_delay_ms) / 1000.0
                     )
                     self._pg_tracker.reset()
+                    self._gesture_ctrl.reset()
                     self._last_pg_reason = ""
                     self._last_pg_id_check_ts = 0.0
+                    self._last_pg_run_ts = 0.0
                     engine.reset_temporal()
                     self._stranger_start_ts = None
                     last_error = None
@@ -272,6 +302,9 @@ class FaceLockWorker(QThread):
                 # 1. SLEEP & LOCKED_STANDBY: CAMERA 100% OFF!
                 # ----------------------------------------------------------
                 if mode in (WorkerMode.SLEEP, WorkerMode.LOCKED_STANDBY):
+                    if hand_tracker is not None and not self.config.hand_gestures_enabled:
+                        hand_tracker.close()
+                        hand_tracker = None
                     reason = (
                         "Màn hình khóa đang ngủ (chạm phím/chuột để quét)"
                         if mode == WorkerMode.LOCKED_STANDBY
@@ -334,6 +367,7 @@ class FaceLockWorker(QThread):
                     on_label = {
                         WorkerMode.LOCKED_SCAN: "Đang quét FaceID mở khóa",
                         WorkerMode.PRIVACY_GUARD: "Chống nhìn trộm phía sau (~4 FPS)",
+                        WorkerMode.SMART_ASSIST: "Phân tích Mắt / Cử chỉ tay (đang bật)",
                         WorkerMode.ATTENTION_PEEK: "Đang liếc kiểm tra chú ý (1.8s)",
                         WorkerMode.ENROLL: "Đang đăng ký 5 góc khuôn mặt",
                         WorkerMode.PREVIEW: "Đang xem thử nhận diện",
@@ -354,6 +388,87 @@ class FaceLockWorker(QThread):
                         self.scan_timed_out.emit()
                     continue
                 last_frame_id = pkt.frame_id
+
+                # --- SMART_ASSIST: Shared-camera Eye Analytics + Hand Gestures (+ Privacy Guard!) ---
+                if mode == WorkerMode.SMART_ASSIST:
+                    # 1) Optional Privacy Guard throttled cleanly to ~4.5 Hz on the SAME camera stream
+                    if self.config.privacy_guard_enabled and (now - self._last_pg_run_ts) >= 0.22:
+                        self._last_pg_run_ts = now
+                        do_id_check = (
+                            self._pg_tracker.is_alert_active
+                            or (now - self._last_pg_id_check_ts) >= 0.90
+                        )
+                        pg = engine.analyze_privacy_guard(
+                            pkt.frame_bgr,
+                            owner_embeddings=self.config.owner_embeddings,
+                            threshold=self.config.match_threshold,
+                            check_identity=do_id_check,
+                            low_light_boost=self.config.low_light_boost,
+                        )
+                        if do_id_check:
+                            self._last_pg_id_check_ts = now
+
+                        event, reason = self._pg_tracker.update(pg, now=now)
+                        if event == "alert_started":
+                            self._last_pg_reason = reason
+                            snap = self._save_peeker_snapshot(pkt.frame_bgr, pg.peeker_bbox, reason)
+                            self.peeker_detected.emit(reason, snap, pg.num_faces)
+                        elif event == "alert_active" and reason and reason != self._last_pg_reason:
+                            self._last_pg_reason = reason
+                            self.peeker_updated.emit(reason)
+                        elif event == "alert_cleared":
+                            self._last_pg_reason = ""
+                            self.peeker_cleared.emit()
+
+                    # 2) Optional Eye Analytics (reuses FaceLandmarker already in RAM!)
+                    if self.config.eye_analytics_enabled:
+                        eye_sample = engine.analyze_eyes_fast(
+                            pkt.frame_bgr,
+                            is_mirrored=self.config.flip_horizontal,
+                            low_light_boost=self.config.low_light_boost,
+                        )
+                        eye_snap = self._eye_analytics.update(
+                            eye_sample,
+                            enabled=True,
+                            fatigue_alerts_enabled=self.config.eye_fatigue_alerts,
+                            wink_slide_enabled=self.config.eye_wink_slide_enabled,
+                            now=now,
+                        )
+                        if eye_snap.wink_event:
+                            self._gesture_ctrl.handle_eye_wink(eye_snap.wink_event)
+                        if eye_snap.fatigue_alert_msg:
+                            self.smart_action_triggered.emit(
+                                "eye_fatigue",
+                                "Chăm sóc mắt",
+                                eye_snap.fatigue_alert_msg,
+                            )
+                        if (now - self._last_eye_emit_ts) >= 0.22:
+                            self._last_eye_emit_ts = now
+                            self.eye_analytics_updated.emit(eye_snap)
+                    elif (now - self._last_eye_emit_ts) >= 0.80:
+                        self._last_eye_emit_ts = now
+                        self.eye_analytics_updated.emit(EyeAnalyticsSnapshot(enabled=False))
+
+                    # 3) Optional Hand Gestures / Air-Swipe Slide (lazy-loaded ONLY when enabled!)
+                    if self.config.hand_gestures_enabled:
+                        if hand_tracker is None:
+                            try:
+                                hand_tracker = HandGestureTracker()
+                            except Exception as exc:
+                                self.error_occurred.emit(
+                                    f"Không thể nạp mô hình cử chỉ tay: {exc}"
+                                )
+                                hand_tracker = None
+                        if hand_tracker is not None:
+                            h_obs = hand_tracker.process(pkt.frame_bgr, int(now * 1000.0))
+                            self._gesture_ctrl.process_hand(h_obs, now=now)
+                    elif hand_tracker is not None:
+                        hand_tracker.close()
+                        hand_tracker = None
+                        self._gesture_ctrl.reset()
+
+                    time.sleep(0.032)
+                    continue
 
                 # --- PRIVACY_GUARD: Lightweight ~4.5 FPS shoulder-surfing watcher ---
                 if mode == WorkerMode.PRIVACY_GUARD:
@@ -500,6 +615,8 @@ class FaceLockWorker(QThread):
         except Exception as exc:
             self.error_occurred.emit(f"Lỗi động cơ sinh trắc học: {exc}")
         finally:
+            if hand_tracker is not None:
+                hand_tracker.close()
             if camera is not None:
                 self._ensure_camera_off(camera, "Đã dừng")
             if engine is not None:

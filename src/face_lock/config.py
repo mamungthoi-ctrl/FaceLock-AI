@@ -64,10 +64,24 @@ class FaceLockConfig:
 
     # --- Anti-Shoulder-Surfing (Chống nhìn trộm phía sau — OFF by default!) ---
     privacy_guard_enabled: bool = False
-    privacy_guard_action: str = "island_alert"  # "island_alert" (no blur!) or "windows_lock"
+    privacy_guard_action: str = "island_alert"  # "apple_blur", "island_alert", or "windows_lock"
+    privacy_blur_enabled: bool = True           # Independent Apple Frosted Privacy Blur toggle!
+    privacy_blur_intensity: int = 85            # Apple Gaussian Frost intensity [40..100]
     privacy_guard_capture: bool = True
     privacy_guard_sound: bool = True
     privacy_guard_delay_ms: int = 650
+
+    # --- Fused Smart Control: Eye Analytics & Air-Swipe Slide Gestures (ALL independently toggleable!) ---
+    eye_analytics_enabled: bool = False         # Real-time eye analytics (BPM, gaze, PERCLOS)
+    eye_fatigue_alerts: bool = True             # Subtle Dynamic Island dry-eye / fatigue reminders
+    eye_wink_slide_enabled: bool = False        # Optional intentional wink Left/Right -> Prev/Next Slide
+    hand_gestures_enabled: bool = False         # Master switch for Hand Gestures (Ctrl+Alt+G)
+    gesture_slide_swipe_enabled: bool = True    # Wave/Swipe hand Left/Right -> Prev/Next Slide
+    gesture_slide_invert: bool = False          # Invert Left/Right slide swipe direction
+    gesture_swipe_threshold: float = 0.19       # Swipe sensitivity threshold [0.12..0.32]
+    gesture_media_enabled: bool = True          # Basic gestures: Open-Palm Play/Pause + Thumb Volume
+    gesture_scroll_enabled: bool = False        # Basic 2-finger vertical page scroll
+    gesture_island_feedback: bool = True        # Show sleek 165 FPS Dynamic Island toast on gesture
 
     # Owner biometric profile
     owner_name: str = "Chủ nhân"

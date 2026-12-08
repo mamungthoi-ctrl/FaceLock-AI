@@ -14,10 +14,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import time
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -30,7 +31,15 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 
 # ------------------------------------------------------------------
@@ -520,3 +529,155 @@ def draw_sf_alert_badge(p: QPainter, cx: float, cy: float, radius: float) -> Non
     dot_r = max(1.1, radius * 0.12)
     p.drawEllipse(QPointF(cx, cy + radius * 0.36), dot_r, dot_r)
     p.restore()
+
+
+# ------------------------------------------------------------------
+# 9. macOS 26 Tahoe Animated Controls (AppleToggleSwitch & Rows)
+# ------------------------------------------------------------------
+class NoScrollWheelFilter(QObject):
+    """Prevents scroll-wheel inside settings tabs from accidentally editing sliders/combos."""
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if event.type() == QEvent.Type.Wheel and not obj.hasFocus():
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
+
+
+class AppleToggleSwitch(QAbstractButton):
+    """Smooth 165 FPS macOS 26 Tahoe / iOS 26 pill toggle switch."""
+
+    def __init__(self, checked: bool = False, accent: QColor | None = None, parent=None) -> None:
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(42, 24)
+        self._accent = accent or AppleColors.SYSTEM_GREEN
+
+        self._pos = 1.0 if checked else 0.0
+        self._vel = 0.0
+        self._last_t = time.perf_counter()
+
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.timeout.connect(self._tick)
+        self.toggled.connect(self._on_toggled)
+
+    def sizeHint(self) -> QSize:
+        return QSize(42, 24)
+
+    def setChecked(self, checked: bool) -> None:  # noqa: N802
+        super().setChecked(checked)
+        if not self.isVisible():
+            self._pos = 1.0 if checked else 0.0
+            self._vel = 0.0
+            self.update()
+        else:
+            self._start_anim()
+
+    def _on_toggled(self, _checked: bool) -> None:
+        self._start_anim()
+
+    def _start_anim(self) -> None:
+        self._last_t = time.perf_counter()
+        if not self._timer.isActive():
+            self._timer.start(target_frame_interval_ms())
+
+    def _tick(self) -> None:
+        now = time.perf_counter()
+        dt = max(0.001, min(0.03, now - self._last_t))
+        self._last_t = now
+        tgt = 1.0 if self.isChecked() else 0.0
+        self._pos, self._vel = step_apple_spring(self._pos, self._vel, tgt, dt, APPLE_SPRING_SNAPPY)
+        self._pos = max(0.0, min(1.0, self._pos))
+        if abs(self._pos - tgt) < 0.004 and abs(self._vel) < 0.02:
+            self._pos = tgt
+            self._vel = 0.0
+            self._timer.stop()
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        w, h = float(self.width()), float(self.height())
+        r = h * 0.5
+        t = self._pos
+
+        off_c = QColor(255, 255, 255, 34)
+        on_c = self._accent
+        track_col = QColor(
+            int(off_c.red() + (on_c.red() - off_c.red()) * t),
+            int(off_c.green() + (on_c.green() - off_c.green()) * t),
+            int(off_c.blue() + (on_c.blue() - off_c.blue()) * t),
+            int(off_c.alpha() + (235 - off_c.alpha()) * t),
+        )
+        p.setPen(QPen(QColor(255, 255, 255, int(36 * (1.0 - t) + 22)), 1.0))
+        p.setBrush(track_col)
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), r, r)
+
+        pad = 2.5
+        d = h - pad * 2.0
+        knob_x = pad + t * (w - pad * 2.0 - d)
+        knob_rect = QRectF(knob_x, pad, d, d)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 55))
+        p.drawEllipse(knob_rect.translated(0.0, 1.0))
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(knob_rect)
+        p.end()
+
+
+class AppleToggleRow(QWidget):
+    """macOS System Settings toggle row (title + subtitle left, animated AppleToggleSwitch right)."""
+
+    def __init__(
+        self,
+        title: str,
+        subtitle: str = "",
+        checked: bool = False,
+        on_toggled=None,
+        accent: QColor | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 4, 2, 4)
+        lay.setSpacing(12)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
+
+        lbl_t = QLabel(title)
+        lbl_t.setWordWrap(True)
+        lbl_t.setMinimumWidth(0)
+        lbl_t.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_t.setStyleSheet("color: #F5F5F7; font-size: 12.5px; font-weight: 500;")
+        text_col.addWidget(lbl_t)
+
+        if subtitle:
+            lbl_s = QLabel(subtitle)
+            lbl_s.setWordWrap(True)
+            lbl_s.setMinimumWidth(0)
+            lbl_s.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            lbl_s.setStyleSheet("color: rgba(235, 235, 245, 0.58); font-size: 11px;")
+            text_col.addWidget(lbl_s)
+
+        self.switch = AppleToggleSwitch(checked=checked, accent=accent)
+        if on_toggled is not None:
+            self.switch.toggled.connect(on_toggled)
+
+        lay.addLayout(text_col, 1)
+        lay.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def isChecked(self) -> bool:  # noqa: N802
+        return self.switch.isChecked()
+
+    def setChecked(self, checked: bool) -> None:  # noqa: N802
+        self.switch.setChecked(checked)
+
+    def blockSignals(self, block: bool) -> bool:  # noqa: N802
+        return self.switch.blockSignals(block)

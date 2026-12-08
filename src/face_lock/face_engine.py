@@ -1159,3 +1159,88 @@ class BiometricFaceEngine:
             all_bboxes=all_boxes,
             owner_present=True,
         )
+
+    def analyze_eyes_fast(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        is_mirrored: bool = True,
+        low_light_boost: bool = True,
+    ):
+        """Lightweight real-time eye & gaze extraction reusing already-loaded FaceLandmarker."""
+        from .smart_control import EyeSample
+
+        if self._landmarker is None or frame_bgr is None or frame_bgr.size == 0:
+            return EyeSample(detected=False)
+
+        h, w = frame_bgr.shape[:2]
+        if w > 480:
+            s = 480.0 / float(w)
+            small = cv2.resize(
+                frame_bgr, (480, max(240, int(round(h * s)))), interpolation=cv2.INTER_AREA
+            )
+        else:
+            small = frame_bgr
+
+        if low_light_boost and float(np.mean(small[::4, ::4])) < 68.0:
+            small = enhance_low_light_frame(small, sharpen=False)
+
+        rgb = np.ascontiguousarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+        lm_res = self._landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+        if not lm_res.face_landmarks:
+            return EyeSample(detected=False)
+
+        lms = lm_res.face_landmarks[0]
+        pts = [(float(lm.x), float(lm.y)) for lm in lms]
+
+        bs_map: dict[str, float] = {}
+        if lm_res.face_blendshapes and lm_res.face_blendshapes[0]:
+            for cat in lm_res.face_blendshapes[0]:
+                bs_map[str(cat.category_name)] = float(cat.score)
+
+        if is_mirrored:
+            bl = bs_map.get("eyeBlinkRight", 0.0)
+            br = bs_map.get("eyeBlinkLeft", 0.0)
+        else:
+            bl = bs_map.get("eyeBlinkLeft", 0.0)
+            br = bs_map.get("eyeBlinkRight", 0.0)
+
+        # Roll-compensated iris offset
+        def _iris_off(p_out: tuple[float, float], p_in: tuple[float, float], iris: tuple[float, float]) -> tuple[float, float]:
+            lc, rc = (p_out, p_in) if p_out[0] < p_in[0] else (p_in, p_out)
+            vx, vy = rc[0] - lc[0], rc[1] - lc[1]
+            width = math.hypot(vx, vy)
+            if width < 1e-5:
+                return 0.0, 0.0
+            ux, uy = vx / width, vy / width
+            rx = iris[0] - 0.5 * (lc[0] + rc[0])
+            ry = iris[1] - 0.5 * (lc[1] + rc[1])
+            return (rx * ux + ry * uy) / width, (rx * (-uy) + ry * ux) / width
+
+        if len(pts) >= 478:
+            lx, ly = _iris_off(pts[33], pts[133], pts[468])
+            rx, ry = _iris_off(pts[362], pts[263], pts[473])
+            eye_x, eye_y = 0.5 * (lx + rx), 0.5 * (ly + ry)
+        else:
+            eye_x, eye_y = 0.0, 0.0
+
+        yaw_deg, pitch_deg = 0.0, 0.0
+        if lm_res.facial_transformation_matrixes:
+            mat = np.asarray(lm_res.facial_transformation_matrixes[0], dtype=np.float64)
+            if mat.shape == (4, 4):
+                fwd = mat[:3, 2]
+                z_abs = max(abs(float(fwd[2])), 1e-5)
+                yaw_deg = math.degrees(math.atan2(float(fwd[0]), z_abs))
+                pitch_deg = math.degrees(
+                    math.atan2(-float(fwd[1]), math.hypot(float(fwd[0]), z_abs))
+                )
+
+        return EyeSample(
+            detected=True,
+            blink_left=bl,
+            blink_right=br,
+            eye_x=eye_x,
+            eye_y=eye_y,
+            yaw_deg=yaw_deg,
+            pitch_deg=pitch_deg,
+        )

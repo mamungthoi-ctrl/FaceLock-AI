@@ -73,13 +73,13 @@ class IslandState(str, Enum):
 _STATE_DIMS: dict[IslandState, tuple[float, float, float]] = {
     IslandState.HIDDEN: (126.0, 20.0, 10.0),
     IslandState.IDLE: (190.0, 36.0, 18.0),
-    IslandState.MENU: (412.0, 48.0, 24.0),
+    IslandState.MENU: (478.0, 48.0, 24.0),
     IslandState.SCANNING: (168.0, 168.0, 36.0),       # Iconic sculpted Apple Face ID squircle
     IslandState.SCANNING_PIN: (294.0, 214.0, 32.0),   # Concentric Liquid Glass PIN sheet
     IslandState.STANDBY: (286.0, 74.0, 28.0),
     IslandState.ATTENTION: (238.0, 40.0, 20.0),
-    IslandState.VERIFIED: (258.0, 46.0, 23.0),
-    IslandState.ALERT: (316.0, 56.0, 28.0),
+    IslandState.VERIFIED: (284.0, 46.0, 23.0),
+    IslandState.ALERT: (332.0, 56.0, 28.0),
 }
 
 
@@ -90,10 +90,11 @@ class DynamicIslandWindow(QWidget):
     wake_scan_requested = Signal()
     lock_requested = Signal()
     privacy_guard_toggle_requested = Signal()
+    gestures_toggle_requested = Signal()
     open_settings_requested = Signal()
     hide_requested = Signal()
 
-    CANVAS_W = 460
+    CANVAS_W = 508
     CANVAS_H = 258
     TOP_MARGIN = 6
 
@@ -109,6 +110,7 @@ class DynamicIslandWindow(QWidget):
         self._alert_text: str = "Phát hiện người lạ"
         self._alert_sub: str = ""
         self._privacy_guard_on: bool = bool(config.privacy_guard_enabled)
+        self._gestures_on: bool = bool(config.hand_gestures_enabled)
         self._status_text: str = "Face ID"
         self._camera_on: bool = False
         self._scan_rem: float = 10.0
@@ -239,8 +241,13 @@ class DynamicIslandWindow(QWidget):
 
         self._btn_menu_guard = QPushButton("Chống nhìn")
         self._btn_menu_guard.setFixedHeight(28)
-        self._btn_menu_guard.setToolTip("Bật/Tắt chế độ Chống nhìn trộm phía sau (Ctrl+Alt+P)")
+        self._btn_menu_guard.setToolTip("Bật/Tắt chế độ Chống nhìn trộm & Làm mờ Apple (Ctrl+Alt+P)")
         self._btn_menu_guard.clicked.connect(self._on_menu_privacy_guard)
+
+        self._btn_menu_gestures = QPushButton("Cử chỉ")
+        self._btn_menu_gestures.setFixedHeight(28)
+        self._btn_menu_gestures.setToolTip("Bật/Tắt Cử chỉ tay & Vuốt chuyển Slide (Ctrl+Alt+G)")
+        self._btn_menu_gestures.clicked.connect(self._on_menu_gestures)
 
         b_cfg = QPushButton("Cài đặt")
         b_cfg.setFixedHeight(28)
@@ -252,10 +259,12 @@ class DynamicIslandWindow(QWidget):
 
         mlay.addWidget(b_scan)
         mlay.addWidget(self._btn_menu_guard)
+        mlay.addWidget(self._btn_menu_gestures)
         mlay.addWidget(b_cfg)
         mlay.addWidget(b_hide)
         self._menu_bar.hide()
         self._sync_guard_button_style()
+        self._sync_gestures_button_style()
 
         self._scan_bar = QWidget(self)
         self._scan_bar.setStyleSheet(capsule_style)
@@ -437,7 +446,7 @@ class DynamicIslandWindow(QWidget):
         ir = self._island_rect()
         cx = ir.center().x()
         if self._menu_bar.isVisible():
-            w = min(int(ir.width() - 24), 382)
+            w = min(int(ir.width() - 24), 448)
             self._menu_bar.setGeometry(int(cx - w / 2), int(ir.top() + 10), w, 28)
 
         if self._scan_bar.isVisible():
@@ -568,6 +577,54 @@ class DynamicIslandWindow(QWidget):
             self._verified_started_at = time.perf_counter()
             self._set_state(IslandState.VERIFIED)
             self._revert_timer.start(1450)
+
+    def _sync_gestures_button_style(self) -> None:
+        if self._gestures_on:
+            self._btn_menu_gestures.setObjectName("ActiveGuardCapsule")
+            self._btn_menu_gestures.setText("Cử chỉ: Bật")
+        else:
+            self._btn_menu_gestures.setObjectName("")
+            self._btn_menu_gestures.setText("Cử chỉ")
+        self._btn_menu_gestures.style().unpolish(self._btn_menu_gestures)
+        self._btn_menu_gestures.style().polish(self._btn_menu_gestures)
+
+    def set_smart_gestures_active(self, active: bool, announce: bool = False) -> None:
+        self._gestures_on = bool(active)
+        self._sync_gestures_button_style()
+        if announce and self.config.use_dynamic_island and not self._is_locked:
+            self.show_smart_toast(
+                "Cử chỉ && Slide tay",
+                "Đang bật (Vuốt Trái/Phải)" if active else "Đã tắt",
+                duration_ms=1550,
+            )
+
+    def show_smart_toast(
+        self,
+        title: str,
+        subtitle: str = "",
+        *,
+        is_warning: bool = False,
+        duration_ms: int = 1600,
+    ) -> None:
+        """Show a sleek 165 FPS Liquid Glass toast for Slide Swipes, Media, or Eye Health."""
+        if not self.config.use_dynamic_island or self._is_locked:
+            return
+        if self._state == IslandState.ALERT and not is_warning:
+            # Never overwrite an active peeker alert with a minor gesture toast
+            return
+        self._revert_timer.stop()
+        clean_title = title.replace("&&", "&")
+        if is_warning:
+            self._alert_text = clean_title
+            self._alert_sub = subtitle
+            self._set_state(IslandState.ALERT)
+            self._revert_timer.start(max(1800, int(duration_ms)))
+        else:
+            self._verified_title = clean_title
+            self._verified_sub = subtitle
+            self._verified_started_at = time.perf_counter()
+            self._set_state(IslandState.VERIFIED)
+            self._revert_timer.start(max(1100, int(duration_ms)))
 
     def show_peeker_alert(self, reason: str, saved_photo: bool = False) -> None:
         """Pure floating Apple Liquid Glass shoulder-surfing alert (ZERO screen dimming!)."""
@@ -715,6 +772,10 @@ class DynamicIslandWindow(QWidget):
     def _on_menu_privacy_guard(self) -> None:
         self._revert_timer.stop()
         self.privacy_guard_toggle_requested.emit()
+
+    def _on_menu_gestures(self) -> None:
+        self._revert_timer.stop()
+        self.gestures_toggle_requested.emit()
 
     def _on_menu_settings(self) -> None:
         self._revert_timer.stop()

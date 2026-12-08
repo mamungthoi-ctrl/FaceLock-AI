@@ -54,11 +54,14 @@ from ..cred_vault import (
 )
 from ..face_engine import FaceAnalysis
 from ..security import is_startup_enabled, lock_windows_workstation, set_startup_enabled
+from ..smart_control import EyeAnalyticsSnapshot
 from ..system_events import WindowsEventHook
 from ..worker import BiometricPacket, FaceLockWorker, WorkerMode
+from .apple_tokens import AppleColors, AppleToggleRow
 from .dynamic_island import DynamicIslandWindow
 from .enroll_dialog import EnrollDialog
 from .lock_screen import LockScreenWindow
+from .privacy_blur import ApplePrivacyBlurController
 
 
 class _NoScrollWheelFilter(QObject):
@@ -362,8 +365,8 @@ class MainWindow(QMainWindow):
         self._icon_active = create_facelock_icon(camera_active=True)
         self.setWindowTitle(f"FaceLock AI v{__version__} — by {__author__}")
         self.setWindowIcon(self._icon_idle)
-        self.resize(1180, 760)
-        self.setMinimumSize(980, 640)
+        self.resize(1240, 780)
+        self.setMinimumSize(1020, 660)
 
         self._enroll_dialog: EnrollDialog | None = None
         self._wheel_guard = _NoScrollWheelFilter(self)
@@ -375,7 +378,14 @@ class MainWindow(QMainWindow):
         self._island.wake_scan_requested.connect(self._on_lock_screen_wake_scan)
         self._island.lock_requested.connect(self._on_lock_now)
         self._island.privacy_guard_toggle_requested.connect(self._on_toggle_privacy_guard)
+        self._island.gestures_toggle_requested.connect(self._on_toggle_hand_gestures)
         self._island.open_settings_requested.connect(self._restore_window)
+
+        # Apple Frosted Privacy Blur multi-monitor overlay (toggleable ON/OFF!)
+        self._privacy_blur = ApplePrivacyBlurController(parent=self)
+        self._privacy_blur.snoozed.connect(
+            lambda sec: self._append_log(f"👁 Tạm hiện rõ màn hình trong {sec:.0f}s (Esc).")
+        )
 
         # Optional legacy fullscreen lock screen (only used if user turns OFF Dynamic Island)
         self._fullscreen_lock = LockScreenWindow(self.config)
@@ -391,10 +401,13 @@ class MainWindow(QMainWindow):
         self._worker.camera_power_changed.connect(self._on_camera_power_changed)
         self._worker.intruder_captured.connect(self._on_intruder_captured)
         self._worker.peeker_detected.connect(self._on_peeker_detected)
-        self._worker.peeker_updated.connect(self._island.update_peeker_alert)
+        self._worker.peeker_updated.connect(self._on_peeker_updated)
         self._worker.peeker_cleared.connect(self._on_peeker_cleared)
+        self._worker.eye_analytics_updated.connect(self._on_eye_analytics_updated)
+        self._worker.smart_action_triggered.connect(self._on_smart_action_triggered)
         self._worker.lock_hotkey_pressed.connect(self._on_lock_now)
         self._worker.privacy_guard_hotkey_pressed.connect(self._on_toggle_privacy_guard)
+        self._worker.smart_gestures_hotkey_pressed.connect(self._on_toggle_hand_gestures)
         self._worker.error_occurred.connect(self._on_worker_error)
         self._worker.status_message.connect(self._on_worker_status)
 
@@ -453,7 +466,11 @@ class MainWindow(QMainWindow):
         return self.config.is_enrolled or self.config.has_pin
 
     def _default_idle_worker_mode(self) -> WorkerMode:
-        return WorkerMode.PRIVACY_GUARD if self.config.privacy_guard_enabled else WorkerMode.SLEEP
+        if self.config.eye_analytics_enabled or self.config.hand_gestures_enabled:
+            return WorkerMode.SMART_ASSIST
+        if self.config.privacy_guard_enabled:
+            return WorkerMode.PRIVACY_GUARD
+        return WorkerMode.SLEEP
 
     def _handle_os_sleep(self) -> None:
         self._append_log("🌙 Windows đang vào chế độ Sleep — đảm bảo Camera TẮT hoàn toàn.")
@@ -570,11 +587,12 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_system_tab(), "⚡ Hệ thống")
         self.tabs.addTab(self._build_winlogon_tab(), "🪟 Win+L")
         self.tabs.addTab(self._build_security_tab(), "🛡 Bảo mật 3D")
+        self.tabs.addTab(self._build_smart_control_tab(), "🖐 Cử chỉ && Mắt")
         self.tabs.addTab(self._build_intruder_tab(), "📸 Nhật ký")
 
         splitter.addWidget(left)
         splitter.addWidget(self.tabs)
-        splitter.setSizes([640, 510])
+        splitter.setSizes([560, 640])
         main_lay.addWidget(splitter, 1)
 
     def _build_header(self) -> QFrame:
@@ -588,7 +606,7 @@ class MainWindow(QMainWindow):
         col.setSpacing(1)
         t = QLabel(f"FaceLock AI v{__version__}  •  by {__author__}")
         t.setObjectName("TitleLabel")
-        s = QLabel("Camera TẮT hoàn toàn lúc thường • Khóa nhanh: Ctrl+Alt+L • Chống nhìn trộm: Ctrl+Alt+P")
+        s = QLabel("Camera TẮT hoàn toàn lúc thường • Khóa: Ctrl+Alt+L • Chống nhìn: Ctrl+Alt+P • Cử chỉ tay: Ctrl+Alt+G")
         s.setObjectName("MutedLabel")
         col.addWidget(t)
         col.addWidget(s)
@@ -873,28 +891,33 @@ class MainWindow(QMainWindow):
     def _build_security_tab(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         inner = QWidget()
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(12, 12, 12, 16)
+        lay.setContentsMargins(10, 10, 10, 16)
         lay.setSpacing(12)
 
-        g_bio = QGroupBox("🛡 Nhận diện 128-D & Chống giả mạo ảnh (Liveness 3D)")
+        g_bio = QGroupBox("🛡 Nhận diện 128-D && Liveness 3D")
         f_bio = QFormLayout(g_bio)
         f_bio.setSpacing(10)
 
         self.liveness_combo = QComboBox()
+        self.liveness_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.liveness_combo.setMinimumContentsLength(14)
         self.liveness_combo.addItem(
-            "Bảo mật tối đa: Thử thách ngẫu nhiên (Nháy mắt / Xoay trái / Phải — chống cả video!)",
+            "Bảo mật tối đa: Thử thách ngẫu nhiên (chống video)",
             "random_challenge",
         )
-        self.liveness_combo.addItem("Cân bằng: Khuôn mặt + Nháy mắt hoặc xoay nhẹ đầu", "blink_or_turn")
-        self.liveness_combo.addItem("Nghiêm ngặt: Bắt buộc nháy mắt để mở khóa", "blink")
+        self.liveness_combo.addItem("Cân bằng: Nháy mắt hoặc xoay nhẹ đầu", "blink_or_turn")
+        self.liveness_combo.addItem("Nghiêm ngặt: Bắt buộc nháy mắt", "blink")
         self.liveness_combo.addItem("Nhanh nhất: Khuôn mặt + Chiều sâu 3D", "quick")
         lidx = self.liveness_combo.findData(self.config.liveness_mode)
         if lidx >= 0:
             self.liveness_combo.setCurrentIndex(lidx)
         self.liveness_combo.currentIndexChanged.connect(self._on_liveness_changed)
-        f_bio.addRow("Chế độ chống ảnh/video giả:", self.liveness_combo)
+        f_bio.addRow("Chống giả mạo:", self.liveness_combo)
 
         th_row = QHBoxLayout()
         self.sl_thresh = QSlider(Qt.Orientation.Horizontal)
@@ -905,18 +928,22 @@ class MainWindow(QMainWindow):
         self.sl_thresh.valueChanged.connect(self._on_thresh_changed)
         th_row.addWidget(self.sl_thresh, 1)
         th_row.addWidget(self.lbl_thresh)
-        f_bio.addRow("Ngưỡng khớp mặt (cao = chặt hơn):", th_row)
+        f_bio.addRow("Ngưỡng khớp mặt:", th_row)
 
-        self.chk_low_light_boost = QCheckBox(
-            "AI tự động bù thiếu sáng & khử mờ camera (LAB CLAHE + gom đa khung hình, giữ nguyên bảo mật)"
+        self.chk_low_light_boost = AppleToggleRow(
+            "AI bù thiếu sáng & khử mờ camera",
+            "Tự kích hoạt khi phòng tối/mờ (LAB CLAHE + đa khung hình, giữ nguyên bảo mật)",
+            checked=self.config.low_light_boost,
+            on_toggled=lambda v: self._set_cfg("low_light_boost", v),
         )
-        self.chk_low_light_boost.setChecked(self.config.low_light_boost)
-        self.chk_low_light_boost.toggled.connect(lambda v: self._set_cfg("low_light_boost", v))
         f_bio.addRow(self.chk_low_light_boost)
 
-        self.chk_intruder = QCheckBox("Chụp ảnh người lạ nếu đứng trước màn hình khóa > 2 giây")
-        self.chk_intruder.setChecked(self.config.capture_intruders)
-        self.chk_intruder.toggled.connect(lambda v: self._set_cfg("capture_intruders", v))
+        self.chk_intruder = AppleToggleRow(
+            "Chụp ảnh người lạ trên màn hình khóa",
+            "Tự lưu ảnh vào Nhật ký nếu người lạ đứng trước camera > 2 giây",
+            checked=self.config.capture_intruders,
+            on_toggled=lambda v: self._set_cfg("capture_intruders", v),
+        )
         f_bio.addRow(self.chk_intruder)
 
         btn_clear = QPushButton("🗑 Xóa dữ liệu khuôn mặt đã đăng ký")
@@ -925,42 +952,69 @@ class MainWindow(QMainWindow):
         f_bio.addRow(btn_clear)
         lay.addWidget(g_bio)
 
-        # Group 2: Anti-Shoulder-Surfing (Chống nhìn trộm phía sau)
-        g_pg = QGroupBox("👁 Chống nhìn trộm phía sau (Privacy Guard • Ctrl+Alt+P)")
-        f_pg = QFormLayout(g_pg)
-        f_pg.setSpacing(9)
+        # Group 2: Anti-Shoulder-Surfing + Apple Frosted Privacy Blur
+        g_pg = QGroupBox("👁 Chống nhìn trộm && Làm mờ Apple")
+        v_pg = QVBoxLayout(g_pg)
+        v_pg.setSpacing(8)
 
-        self.chk_privacy_guard = QCheckBox(
-            "Bật chế độ Chống nhìn trộm phía sau (quét nhẹ ~4 FPS, phát hiện người đứng sau/người lạ)"
+        self.chk_privacy_guard = AppleToggleRow(
+            "Bật Chống nhìn trộm phía sau (Ctrl+Alt+P)",
+            "Quét nhẹ ~4.5 FPS, phát hiện người đứng sau hoặc người lạ liếc màn hình",
+            checked=self.config.privacy_guard_enabled,
+            on_toggled=self._on_privacy_guard_toggled,
         )
-        self.chk_privacy_guard.setChecked(self.config.privacy_guard_enabled)
-        self.chk_privacy_guard.toggled.connect(self._on_privacy_guard_toggled)
-        f_pg.addRow(self.chk_privacy_guard)
+        v_pg.addWidget(self.chk_privacy_guard)
+
+        self.chk_privacy_blur = AppleToggleRow(
+            "Chuẩn làm mờ chống nhìn trộm Apple",
+            "Phủ kính mờ quang học đa màn hình tức thì khi có người nhìn trộm, tự rõ lại khi họ đi",
+            checked=self.config.privacy_blur_enabled,
+            on_toggled=self._on_privacy_blur_toggled,
+            accent=AppleColors.SYSTEM_BLUE,
+        )
+        v_pg.addWidget(self.chk_privacy_blur)
+
+        f_pg = QFormLayout()
+        f_pg.setSpacing(8)
+
+        blur_row = QHBoxLayout()
+        self.sl_blur_intensity = QSlider(Qt.Orientation.Horizontal)
+        self.sl_blur_intensity.setRange(40, 100)
+        self.sl_blur_intensity.setValue(int(self.config.privacy_blur_intensity))
+        self.lbl_blur_intensity = QLabel(f"{int(self.config.privacy_blur_intensity)}%")
+        self.lbl_blur_intensity.setStyleSheet("color: #64D2FF; font-weight: 700; min-width: 40px;")
+        self.sl_blur_intensity.valueChanged.connect(self._on_blur_intensity_changed)
+        blur_row.addWidget(self.sl_blur_intensity, 1)
+        blur_row.addWidget(self.lbl_blur_intensity)
+        f_pg.addRow("Độ mờ kính Apple:", blur_row)
 
         self.pg_action_combo = QComboBox()
+        self.pg_action_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.pg_action_combo.setMinimumContentsLength(14)
         self.pg_action_combo.addItem(
-            "Cảnh báo gọn trên Dynamic Island Liquid Glass + lưu ảnh (KHÔNG che màn hình)",
+            "Làm mờ Apple + Dynamic Island (Khuyên dùng)",
+            "apple_blur",
+        )
+        self.pg_action_combo.addItem(
+            "Chỉ cảnh báo Dynamic Island (Không làm mờ)",
             "island_alert",
         )
         self.pg_action_combo.addItem(
-            "Cảnh báo + lưu ảnh + tự khóa màn hình gốc Windows (Win+L)",
+            "Làm mờ + Khóa Windows (Win+L)",
             "windows_lock",
         )
-        pidx = self.pg_action_combo.findData(self.config.privacy_guard_action)
+        eff_action = (
+            "apple_blur"
+            if (self.config.privacy_guard_action == "island_alert" and self.config.privacy_blur_enabled)
+            else self.config.privacy_guard_action
+        )
+        pidx = self.pg_action_combo.findData(eff_action)
         if pidx >= 0:
             self.pg_action_combo.setCurrentIndex(pidx)
         self.pg_action_combo.currentIndexChanged.connect(self._on_pg_action_changed)
-        f_pg.addRow("Phản ứng khi phát hiện:", self.pg_action_combo)
-
-        self.chk_pg_capture = QCheckBox("Tự động chụp ảnh người nhìn trộm lưu vào tab Nhật ký")
-        self.chk_pg_capture.setChecked(self.config.privacy_guard_capture)
-        self.chk_pg_capture.toggled.connect(lambda v: self._set_cfg("privacy_guard_capture", v))
-        f_pg.addRow(self.chk_pg_capture)
-
-        self.chk_pg_sound = QCheckBox("Phát âm báo nhẹ khi phát hiện có người nhìn trộm")
-        self.chk_pg_sound.setChecked(self.config.privacy_guard_sound)
-        self.chk_pg_sound.toggled.connect(lambda v: self._set_cfg("privacy_guard_sound", v))
-        f_pg.addRow(self.chk_pg_sound)
+        f_pg.addRow("Phản ứng:", self.pg_action_combo)
 
         self.spin_pg_delay = QSpinBox()
         self.spin_pg_delay.setRange(300, 2000)
@@ -968,12 +1022,30 @@ class MainWindow(QMainWindow):
         self.spin_pg_delay.setSuffix(" ms")
         self.spin_pg_delay.setValue(self.config.privacy_guard_delay_ms)
         self.spin_pg_delay.valueChanged.connect(self._on_pg_delay_changed)
-        f_pg.addRow("Lọc người đi lướt ngang qua:", self.spin_pg_delay)
+        f_pg.addRow("Lọc đi lướt qua:", self.spin_pg_delay)
+        v_pg.addLayout(f_pg)
+
+        self.chk_pg_capture = AppleToggleRow(
+            "Tự động chụp ảnh người nhìn trộm lưu Nhật ký",
+            checked=self.config.privacy_guard_capture,
+            on_toggled=lambda v: self._set_cfg("privacy_guard_capture", v),
+        )
+        self.chk_pg_sound = AppleToggleRow(
+            "Phát âm báo nhẹ khi phát hiện người nhìn trộm",
+            checked=self.config.privacy_guard_sound,
+            on_toggled=lambda v: self._set_cfg("privacy_guard_sound", v),
+        )
+        v_pg.addWidget(self.chk_pg_capture)
+        v_pg.addWidget(self.chk_pg_sound)
+
+        btn_test_blur = QPushButton("👁 Xem thử làm mờ chuẩn Apple (3s)")
+        btn_test_blur.clicked.connect(self._on_preview_apple_blur)
+        v_pg.addWidget(btn_test_blur)
 
         lay.addWidget(g_pg)
 
-        # Group 3: Cryptographic & Anti-Replay Hardening Status (v1.3)
-        g_hard = QGroupBox("🔐 Gia cố Bảo mật & Chống Video Giả (v1.3)")
+        # Group 3: Cryptographic & Anti-Replay Hardening Status (v1.4)
+        g_hard = QGroupBox("🔐 Gia cố Bảo mật && Chống Video Giả")
         v_hard = QVBoxLayout(g_hard)
         v_hard.setSpacing(6)
         self.lbl_seal_status = QLabel("—")
@@ -989,6 +1061,153 @@ class MainWindow(QMainWindow):
         lbl_layers.setObjectName("MutedLabel")
         v_hard.addWidget(lbl_layers)
         lay.addWidget(g_hard)
+
+        lay.addStretch(1)
+        scroll.setWidget(inner)
+        return scroll
+
+    def _build_smart_control_tab(self) -> QWidget:
+        """Tab gộp từ CamControl AI: Phân tích Mắt & Cử chỉ tay / Vuốt chuyển Slide (100% tắt/bật độc lập)."""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(10, 10, 10, 16)
+        lay.setSpacing(12)
+
+        # Live Eye Analytics Status Card
+        eye_card = QFrame()
+        eye_card.setObjectName("Card")
+        ec_lay = QHBoxLayout(eye_card)
+        ec_lay.setContentsMargins(12, 9, 12, 9)
+        ec_lay.setSpacing(10)
+
+        def _eye_metric(title: str, init_val: str = "Đã tắt") -> QLabel:
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            t = QLabel(title)
+            t.setObjectName("MutedLabel")
+            v = QLabel(init_val)
+            v.setStyleSheet("font-weight: 700; font-size: 12.5px; color: #64D2FF;")
+            col.addWidget(t)
+            col.addWidget(v)
+            ec_lay.addLayout(col, 1)
+            return v
+
+        self.lbl_eye_bpm = _eye_metric("Chớp mắt")
+        self.lbl_eye_open = _eye_metric("Độ mở")
+        self.lbl_eye_gaze = _eye_metric("Hướng nhìn")
+        self.lbl_eye_health = _eye_metric("Tình trạng")
+        lay.addWidget(eye_card)
+
+        # Group 1: Eye Analytics (Phân tích mắt)
+        g_eye = QGroupBox("👀 Phân tích Mắt")
+        v_eye = QVBoxLayout(g_eye)
+        v_eye.setSpacing(8)
+
+        self.sw_eye_analytics = AppleToggleRow(
+            "Phân tích mắt thời gian thực",
+            "Đo chớp mắt/phút, hướng nhìn, độ mở mắt & PERCLOS (dùng chung FaceLandmarker)",
+            checked=self.config.eye_analytics_enabled,
+            on_toggled=self._on_eye_analytics_toggled,
+        )
+        self.sw_eye_fatigue = AppleToggleRow(
+            "Cảnh báo mỏi mắt / khô mắt",
+            "Nhắc nhẹ trên Dynamic Island khi ít chớp mắt hoặc mắt mệt mỏi",
+            checked=self.config.eye_fatigue_alerts,
+            on_toggled=lambda v: self._set_cfg("eye_fatigue_alerts", v),
+        )
+        self.sw_eye_wink_slide = AppleToggleRow(
+            "Nháy mắt chuyển Slide (← / →)",
+            "Nháy mắt trái ← / phải → giữ 0.26s (tắt mặc định để tránh nhầm)",
+            checked=self.config.eye_wink_slide_enabled,
+            on_toggled=lambda v: self._set_cfg("eye_wink_slide_enabled", v),
+            accent=AppleColors.SYSTEM_BLUE,
+        )
+        v_eye.addWidget(self.sw_eye_analytics)
+        v_eye.addWidget(self.sw_eye_fatigue)
+        v_eye.addWidget(self.sw_eye_wink_slide)
+        lay.addWidget(g_eye)
+
+        # Group 2: Hand Gestures & Air-Swipe Slide Control
+        g_hand = QGroupBox("🖐 Cử chỉ tay && Vuốt Slide")
+        v_hand = QVBoxLayout(g_hand)
+        v_hand.setSpacing(8)
+
+        self.sw_hand_gestures = AppleToggleRow(
+            "Bật điều khiển cử chỉ tay (Ctrl+Alt+G)",
+            "Nạp mô hình bàn tay khi BẬT — tắt đi sẽ giải phóng RAM & tắt camera",
+            checked=self.config.hand_gestures_enabled,
+            on_toggled=self._on_hand_gestures_toggled,
+        )
+        self.sw_slide_swipe = AppleToggleRow(
+            "Vuốt tay Trái / Phải chuyển Slide",
+            "Xòe bàn tay hoặc 3 ngón vẫy ngang để chuyển PowerPoint, PDF, Slides",
+            checked=self.config.gesture_slide_swipe_enabled,
+            on_toggled=lambda v: self._set_cfg("gesture_slide_swipe_enabled", v),
+            accent=AppleColors.SYSTEM_BLUE,
+        )
+        self.sw_slide_invert = AppleToggleRow(
+            "Đảo chiều vuốt Slide (Trái ↔ Phải)",
+            "Đổi hướng vẫy tay theo thói quen thuyết trình của bạn",
+            checked=self.config.gesture_slide_invert,
+            on_toggled=lambda v: self._set_cfg("gesture_slide_invert", v),
+        )
+        self.sw_media_gestures = AppleToggleRow(
+            "Điều khiển Media cơ bản",
+            "Xòe tay giữ 0.7s: Play/Pause • Ngón cái Lên/Xuống: Tăng/Giảm âm lượng",
+            checked=self.config.gesture_media_enabled,
+            on_toggled=lambda v: self._set_cfg("gesture_media_enabled", v),
+        )
+        self.sw_scroll_gesture = AppleToggleRow(
+            "Cuộn trang cơ bản bằng 2 ngón",
+            "Giơ 2 ngón (Trỏ + Giữa) đưa lên/xuống để cuộn tài liệu hoặc web",
+            checked=self.config.gesture_scroll_enabled,
+            on_toggled=lambda v: self._set_cfg("gesture_scroll_enabled", v),
+        )
+        self.sw_gesture_island = AppleToggleRow(
+            "Phản hồi cử chỉ trên Dynamic Island",
+            "Hiện thông báo Liquid Glass 165 FPS khi vuốt Slide hoặc chỉnh Media",
+            checked=self.config.gesture_island_feedback,
+            on_toggled=lambda v: self._set_cfg("gesture_island_feedback", v),
+        )
+
+        for sw in (
+            self.sw_hand_gestures,
+            self.sw_slide_swipe,
+            self.sw_slide_invert,
+            self.sw_media_gestures,
+            self.sw_scroll_gesture,
+            self.sw_gesture_island,
+        ):
+            v_hand.addWidget(sw)
+
+        f_sw = QFormLayout()
+        f_sw.setSpacing(8)
+        sw_row = QHBoxLayout()
+        self.sl_swipe_th = QSlider(Qt.Orientation.Horizontal)
+        self.sl_swipe_th.setRange(12, 32)
+        self.sl_swipe_th.setValue(int(round(self.config.gesture_swipe_threshold * 100)))
+        self.lbl_swipe_th = QLabel(f"{self.config.gesture_swipe_threshold:.2f}")
+        self.lbl_swipe_th.setStyleSheet("color: #34D399; font-weight: 700; min-width: 38px;")
+        self.sl_swipe_th.valueChanged.connect(self._on_swipe_thresh_changed)
+        sw_row.addWidget(self.sl_swipe_th, 1)
+        sw_row.addWidget(self.lbl_swipe_th)
+        f_sw.addRow("Ngưỡng vuốt Slide:", sw_row)
+        v_hand.addLayout(f_sw)
+        lay.addWidget(g_hand)
+
+        tip = QLabel(
+            "• <b>Tối ưu pin &amp; Camera:</b> Khi tắt cả Chống nhìn trộm, Phân tích mắt và Cử chỉ tay, "
+            "webcam tự TẮT 100% và chỉ bật đúng lúc quét Face ID.<br>"
+            "• <b>Phím tắt:</b> <code>Ctrl+Alt+G</code> Bật/Tắt nhanh Cử chỉ tay &amp; Vuốt Slide."
+        )
+        tip.setWordWrap(True)
+        tip.setMinimumWidth(0)
+        tip.setTextFormat(Qt.TextFormat.RichText)
+        tip.setObjectName("MutedLabel")
+        lay.addWidget(tip)
 
         lay.addStretch(1)
         scroll.setWidget(inner)
@@ -1060,7 +1279,12 @@ class MainWindow(QMainWindow):
         self._act_tray_guard = QAction("👁 Bật Chống nhìn trộm (Ctrl+Alt+P)", self)
         self._act_tray_guard.triggered.connect(self._on_toggle_privacy_guard)
         menu.addAction(self._act_tray_guard)
+
+        self._act_tray_gestures = QAction("🖐 Bật Cử chỉ && Slide tay (Ctrl+Alt+G)", self)
+        self._act_tray_gestures.triggered.connect(self._on_toggle_hand_gestures)
+        menu.addAction(self._act_tray_gestures)
         self._sync_privacy_guard_ui()
+        self._sync_smart_control_ui()
 
         act_lock_sleep = QAction("🌙 Khóa ở chế độ Ngủ (Tắt hẳn Camera)", self)
         act_lock_sleep.triggered.connect(
@@ -1121,6 +1345,10 @@ class MainWindow(QMainWindow):
             hooks.append(f"Rảnh {self.config.idle_timeout_sec}s")
         if self.config.privacy_guard_enabled:
             hooks.append("Chống nhìn trộm")
+        if self.config.eye_analytics_enabled:
+            hooks.append("Phân tích mắt")
+        if self.config.hand_gestures_enabled:
+            hooks.append("Cử chỉ tay")
         self.lbl_sys_badge.setText(" + ".join(hooks) if hooks else "Chỉ khóa thủ công")
         self.lbl_sys_badge.setStyleSheet("font-weight: 700; color: #38BDF8;")
 
@@ -1269,6 +1497,7 @@ class MainWindow(QMainWindow):
         ui = self._active_lock_ui
         if not self._can_lock() or ui.is_locked:
             return
+        self._privacy_blur.disengage(immediate=True)
         self._preview_on = False
         self.btn_toggle_cam.setText("▶ Thử nhận diện Cam")
         tag = f" ({source})" if source else ""
@@ -1347,17 +1576,63 @@ class MainWindow(QMainWindow):
             self._worker.set_mode(self._default_idle_worker_mode())
         if not enabled:
             self._island.clear_peeker_alert()
+            self._privacy_blur.disengage()
         self._island.set_privacy_guard_active(enabled, announce=True)
         self._append_log(
-            "👁 Đã BẬT chế độ Chống nhìn trộm phía sau (~4 FPS, cảnh báo Liquid Glass)."
-            if enabled
-            else "⚪ Đã TẮT chế độ Chống nhìn trộm (Camera TẮT hoàn toàn)."
+            "👁 Đã BẬT chế độ Chống nhìn trộm (kèm Làm mờ chuẩn Apple)."
+            if (enabled and self.config.privacy_blur_enabled)
+            else (
+                "👁 Đã BẬT chế độ Chống nhìn trộm phía sau (~4.5 FPS, cảnh báo Liquid Glass)."
+                if enabled
+                else "⚪ Đã TẮT chế độ Chống nhìn trộm."
+            )
         )
+
+    def _on_privacy_blur_toggled(self, enabled: bool) -> None:
+        self.config.privacy_blur_enabled = bool(enabled)
+        if enabled and self.config.privacy_guard_action == "island_alert":
+            self.config.privacy_guard_action = "apple_blur"
+        elif not enabled and self.config.privacy_guard_action == "apple_blur":
+            self.config.privacy_guard_action = "island_alert"
+        if hasattr(self, "pg_action_combo"):
+            idx = self.pg_action_combo.findData(self.config.privacy_guard_action)
+            if idx >= 0:
+                self.pg_action_combo.blockSignals(True)
+                self.pg_action_combo.setCurrentIndex(idx)
+                self.pg_action_combo.blockSignals(False)
+        if not enabled:
+            self._privacy_blur.disengage()
+        self._save()
+        self._append_log(
+            "🫧 Đã BẬT chuẩn Làm mờ chống nhìn trộm Apple (Frosted Liquid Glass)."
+            if enabled
+            else "⚪ Đã TẮT làm mờ màn hình khi nhìn trộm (chỉ giữ cảnh báo Dynamic Island)."
+        )
+
+    def _on_blur_intensity_changed(self, val: int) -> None:
+        self.config.privacy_blur_intensity = int(val)
+        self.lbl_blur_intensity.setText(f"{int(val)}%")
+        self._save()
+
+    def _on_preview_apple_blur(self) -> None:
+        self._privacy_blur.preview_blur(
+            seconds=3.2, intensity_pct=int(self.config.privacy_blur_intensity)
+        )
+        self._island.raise_()
 
     def _on_pg_action_changed(self, _idx: int) -> None:
         val = self.pg_action_combo.currentData()
         if isinstance(val, str):
             self.config.privacy_guard_action = val
+            if val == "apple_blur":
+                self.config.privacy_blur_enabled = True
+            elif val == "island_alert":
+                self.config.privacy_blur_enabled = False
+                self._privacy_blur.disengage()
+            if hasattr(self, "chk_privacy_blur"):
+                self.chk_privacy_blur.blockSignals(True)
+                self.chk_privacy_blur.setChecked(self.config.privacy_blur_enabled)
+                self.chk_privacy_blur.blockSignals(False)
             self._save()
 
     def _on_pg_delay_changed(self, val: int) -> None:
@@ -1366,7 +1641,17 @@ class MainWindow(QMainWindow):
         self._save()
 
     def _on_peeker_detected(self, reason: str, snap_path: str, _num_faces: int) -> None:
+        should_blur = (
+            self.config.privacy_blur_enabled
+            or self.config.privacy_guard_action == "apple_blur"
+        )
+        if should_blur:
+            self._privacy_blur.engage(
+                reason,
+                intensity_pct=int(self.config.privacy_blur_intensity),
+            )
         self._island.show_peeker_alert(reason, saved_photo=bool(snap_path))
+        self._island.raise_()
         if self.config.privacy_guard_sound:
             try:
                 winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
@@ -1379,9 +1664,104 @@ class MainWindow(QMainWindow):
         if self.config.privacy_guard_action == "windows_lock":
             QTimer.singleShot(350, lock_windows_workstation)
 
+    def _on_peeker_updated(self, reason: str) -> None:
+        self._island.update_peeker_alert(reason)
+        self._privacy_blur.update_reason(reason)
+
     def _on_peeker_cleared(self) -> None:
+        self._privacy_blur.disengage()
         self._island.clear_peeker_alert()
-        self._append_log("✓ Khu vực phía sau đã an toàn — ẩn cảnh báo.")
+        self._append_log("✓ Khu vực phía sau đã an toàn — tự làm rõ màn hình & ẩn cảnh báo.")
+
+    # --- Smart Control (Eye Analytics & Hand Gestures / Slide Swipe) ---
+    def _sync_smart_control_ui(self) -> None:
+        g_on = bool(self.config.hand_gestures_enabled)
+        e_on = bool(self.config.eye_analytics_enabled)
+        if hasattr(self, "sw_hand_gestures"):
+            self.sw_hand_gestures.blockSignals(True)
+            self.sw_hand_gestures.setChecked(g_on)
+            self.sw_hand_gestures.blockSignals(False)
+        if hasattr(self, "sw_eye_analytics"):
+            self.sw_eye_analytics.blockSignals(True)
+            self.sw_eye_analytics.setChecked(e_on)
+            self.sw_eye_analytics.blockSignals(False)
+        if hasattr(self, "_act_tray_gestures"):
+            self._act_tray_gestures.setText(
+                "🖐 Tắt Cử chỉ && Slide tay (Ctrl+Alt+G)"
+                if g_on
+                else "🖐 Bật Cử chỉ && Slide tay (Ctrl+Alt+G)"
+            )
+        self._island.set_smart_gestures_active(g_on, announce=False)
+
+    def _on_eye_analytics_toggled(self, enabled: bool) -> None:
+        self.config.eye_analytics_enabled = bool(enabled)
+        self._save()
+        self._sync_smart_control_ui()
+        self._refresh_profile_status()
+        if not self._active_lock_ui.is_locked and not self._preview_on:
+            self._worker.set_mode(self._default_idle_worker_mode())
+        if not enabled:
+            self._on_eye_analytics_updated(EyeAnalyticsSnapshot(enabled=False))
+        self._append_log(
+            "👀 Đã BẬT Phân tích mắt thời gian thực (BPM, hướng nhìn, sức khỏe mắt)."
+            if enabled
+            else "⚪ Đã TẮT Phân tích mắt."
+        )
+
+    def _on_toggle_hand_gestures(self) -> None:
+        self._on_hand_gestures_toggled(not self.config.hand_gestures_enabled)
+
+    def _on_hand_gestures_toggled(self, enabled: bool) -> None:
+        self.config.hand_gestures_enabled = bool(enabled)
+        self._save()
+        self._sync_smart_control_ui()
+        self._refresh_profile_status()
+        if not self._active_lock_ui.is_locked and not self._preview_on:
+            self._worker.set_mode(self._default_idle_worker_mode())
+        self._island.set_smart_gestures_active(enabled, announce=True)
+        self._append_log(
+            "🖐 Đã BẬT Cử chỉ tay & Vuốt chuyển Slide Trái/Phải (Ctrl+Alt+G)."
+            if enabled
+            else "⚪ Đã TẮT Cử chỉ tay (giải phóng mô hình bàn tay)."
+        )
+
+    def _on_swipe_thresh_changed(self, val: int) -> None:
+        fval = val / 100.0
+        self.config.gesture_swipe_threshold = fval
+        self.lbl_swipe_th.setText(f"{fval:.2f}")
+        self._save()
+
+    def _on_eye_analytics_updated(self, snap: EyeAnalyticsSnapshot) -> None:
+        if not hasattr(self, "lbl_eye_bpm"):
+            return
+        if not snap.enabled:
+            for lbl in (self.lbl_eye_bpm, self.lbl_eye_open, self.lbl_eye_gaze, self.lbl_eye_health):
+                lbl.setText("Đã tắt")
+                lbl.setStyleSheet("font-weight: 700; font-size: 13px; color: #94A3B8;")
+            return
+        if not snap.face_detected:
+            self.lbl_eye_bpm.setText(f"{snap.blinks_per_min:.0f}/phút")
+            self.lbl_eye_open.setText("—")
+            self.lbl_eye_gaze.setText("Chờ mặt")
+            self.lbl_eye_health.setText("Đang chờ")
+            return
+        self.lbl_eye_bpm.setText(f"{snap.blinks_per_min:.0f}/phút ({snap.total_blinks})")
+        self.lbl_eye_bpm.setStyleSheet("font-weight: 700; font-size: 13px; color: #64D2FF;")
+        self.lbl_eye_open.setText(f"{snap.openness_avg_pct}% (T {snap.openness_left_pct}% / P {snap.openness_right_pct}%)")
+        self.lbl_eye_open.setStyleSheet("font-weight: 700; font-size: 13px; color: #F5F5F7;")
+        self.lbl_eye_gaze.setText(f"{snap.gaze_zone} ({snap.attention_pct}%)")
+        self.lbl_eye_gaze.setStyleSheet("font-weight: 700; font-size: 13px; color: #A5B4FC;")
+        h_col = "#30D158" if snap.fatigue_level == "Tốt" else ("#FF9F0A" if snap.fatigue_level == "Khô mắt" else "#FF453A")
+        self.lbl_eye_health.setText(snap.fatigue_level)
+        self.lbl_eye_health.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {h_col};")
+
+    def _on_smart_action_triggered(self, key: str, title: str, subtitle: str) -> None:
+        self._append_log(f"🖐 [{key}] {title} — {subtitle}")
+        if key == "eye_fatigue":
+            if self.config.eye_fatigue_alerts:
+                self._island.show_smart_toast(title, subtitle, is_warning=True, duration_ms=3400)
+        elif self.config.gesture_island_feedback:
+            self._island.show_smart_toast(title, subtitle, is_warning=False, duration_ms=1450)
 
     def _on_packet_ready(self, pkt: BiometricPacket) -> None:
         if pkt.mode == WorkerMode.LOCKED_SCAN:
@@ -1698,6 +2078,7 @@ class MainWindow(QMainWindow):
 
         self._save()
         self._win_hook.unregister()
+        self._privacy_blur.close_all()
         self._fullscreen_lock._is_locked = False
         self._fullscreen_lock.close()
         self._island.close()

@@ -82,6 +82,7 @@ a_gui = Analysis(
         "face_lock.cred_vault",
         "face_lock.auth_service",
         "face_lock.security",
+        "face_lock.smart_control",
         "face_lock.system_events",
         "face_lock.worker",
         "face_lock.ui.apple_tokens",
@@ -89,6 +90,7 @@ a_gui = Analysis(
         "face_lock.ui.main_window",
         "face_lock.ui.lock_screen",
         "face_lock.ui.enroll_dialog",
+        "face_lock.ui.privacy_blur",
         "face_lock.ui.theme",
         *mp_hidden,
     ],
@@ -174,6 +176,10 @@ EXTRA_ASSETS = [
     ),
     (
         str(ROOT / "models" / "face_landmarker.task"),
+        "models",
+    ),
+    (
+        str(ROOT / "models" / "hand_landmarker.task"),
         "models",
     ),
     (

@@ -113,3 +113,12 @@ def is_ctrl_alt_p_pressed() -> bool:
     alt = bool(u32.GetAsyncKeyState(0x12) & 0x8000)
     key_p = bool(u32.GetAsyncKeyState(0x50) & 0x8000)
     return ctrl and alt and key_p
+
+
+def is_ctrl_alt_g_pressed() -> bool:
+    """Check global Ctrl+Alt+G shortcut to toggle Hand Gestures / Slide Swipe."""
+    u32 = ctypes.windll.user32
+    ctrl = bool(u32.GetAsyncKeyState(0x11) & 0x8000)
+    alt = bool(u32.GetAsyncKeyState(0x12) & 0x8000)
+    key_g = bool(u32.GetAsyncKeyState(0x47) & 0x8000)
+    return ctrl and alt and key_g

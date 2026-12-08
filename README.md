@@ -1,7 +1,7 @@
 # FaceLock AI — Mở khóa Khuôn mặt chuẩn Apple Face ID cho Windows 10/11
 
 > **Tác giả:** [mamungthoi-ctrl](https://github.com/mamungthoi-ctrl)  
-> **Phiên bản:** `v1.3.1` • **100% Offline** • **Windows 10/11 x64**
+> **Phiên bản:** `v1.4.0` • **100% Offline** • **Windows 10/11 x64**
 
 Ứng dụng mở khóa máy tính Windows bằng khuôn mặt dùng webcam thường, kết hợp **OpenCV YuNet + SFace 128-D**, **MediaPipe 3D Anti-Spoof Liveness**, **Windows Credential Provider V2 (C++20 COM DLL)** cho màn hình khóa gốc **`Win + L` & bật nguồn máy**, giao diện **Apple Liquid Glass Dynamic Island 165 FPS** và **Chống nhìn trộm phía sau (Privacy Guard)**.
 
@@ -9,9 +9,9 @@
 
 ## Tải bộ cài nhanh (không cần cài Python hay Visual Studio)
 
-👉 Tải trực tiếp **`FaceLockAI_Setup_v1.3.1.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
+👉 Tải trực tiếp **`FaceLockAI_Setup_v1.4.0.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
 
-1. Chạy `FaceLockAI_Setup_v1.3.1.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
+1. Chạy `FaceLockAI_Setup_v1.4.0.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
 2. Mở **FaceLock AI** → bấm **Đăng ký khuôn mặt** (5 góc) → **Đặt mã PIN dự phòng**.
 3. Vào tab **Màn hình khóa gốc (Win+L)** → bấm **Lưu mật khẩu Windows (DPAPI)** để dùng mở khóa ngay ở **`Win + L`** và khi bật nguồn máy.
 
@@ -44,9 +44,13 @@
   - Đèn webcam tắt hoàn toàn, không tốn CPU/pin, không xung đột Zoom/OBS. Chỉ tự mở trong đúng nhịp quét mở khóa rồi tắt ngay lập tức.
 - **Apple Liquid Glass Dynamic Island (165 FPS)**:
   - Khúc xạ nền cục bộ bên trong khối bo góc liên tục (*continuous squircle*), viền ánh sáng khúc xạ trắng bạc, bóng đổ 2 tầng siêu mịn, vật lý lò xo Apple Gen-3 chạy `PreciseTimer` **165 FPS** — **không làm tối màn hình**, tự ẩn gọn vào mép trên sau vài giây.
-- **Chống nhìn trộm phía sau (Privacy Guard — `Ctrl + Alt + P`)**:
+- **Chống nhìn trộm & Làm mờ chuẩn Apple (Privacy Guard + Frosted Liquid Glass Blur — `Ctrl + Alt + P`, v1.4.0)**:
   - Bật/tắt 1 chạm khi ngồi quán cà phê hoặc văn phòng; quét nhẹ ~4.5 FPS, lọc người đi lướt ngang qua (`< 0.65s`).
-  - Phát hiện người đứng sau lưng (**Bên trái / Bên phải / Phía sau**) hoặc người lạ ngồi trước màn hình → cảnh báo gọn trên Dynamic Island Liquid Glass + tự lưu ảnh vào Nhật ký (không làm mờ màn hình), tự ẩn khi người kia rời đi.
+  - **Chuẩn làm mờ chống nhìn trộm Apple (có thể tắt/bật độc lập & chỉnh độ mờ `40%–100%`)**: phủ kính mờ quang học Gaussian đa màn hình mượt **165 FPS** kèm thẻ bảo mật Apple ở trung tâm (`Tạm hiện rõ Esc` / `Khóa Win+L`) ngay khi có người nhìn trộm, rồi tự làm rõ mượt mà ngay khi họ rời đi.
+  - Có nút **Xem thử làm mờ Apple (3s)** và tùy chọn phản ứng linh hoạt (*Làm mờ Apple + Dynamic Island* / *Chỉ cảnh báo Dynamic Island* / *Làm mờ + Khóa Win+L*).
+- **Phân tích Mắt & Cử chỉ tay / Vuốt chuyển Slide không chạm (v1.4.0 — gộp từ CamControl AI, tất cả tắt/bật độc lập)**:
+  - **Phân tích Mắt (Eye Analytics)**: đo nhịp chớp mắt/phút (BPM), độ mở mắt Trái/Phải, hướng ánh nhìn, độ tập trung và PERCLOS mỏi mắt — nhắc nhẹ trên Dynamic Island khi khô mắt/mỏi mắt, kèm tùy chọn *Nháy mắt chuyển Slide* (tắt mặc định).
+  - **Vuốt tay Trái / Phải chuyển Slide (`Ctrl + Alt + G`)**: xòe bàn tay hoặc giơ 3 ngón vẫy ngang để chuyển Slide PowerPoint / PDF / Google Slides (có công tắc đảo chiều & chỉnh độ nhạy), kèm **Điều khiển Media cơ bản** (xòe tay giữ: Play/Pause, ngón cái Lên/Xuống: Âm lượng) và **Cuộn trang 2 ngón** — chỉ nạp mô hình bàn tay khi bật và tắt hẳn camera khi tắt hết tính năng.
 
 ---
 
@@ -56,7 +60,8 @@
 | --- | --- |
 | **`Win + L`** | Khóa Windows gốc & mở khóa bằng khuôn mặt |
 | **`Ctrl + Alt + L`** | Gọi Dynamic Island quét ẩn Face ID (165 FPS) |
-| **`Ctrl + Alt + P`** | Bật / Tắt nhanh chế độ **Chống nhìn trộm phía sau** |
+| **`Ctrl + Alt + P`** | Bật / Tắt nhanh chế độ **Chống nhìn trộm & Làm mờ Apple** |
+| **`Ctrl + Alt + G`** | Bật / Tắt nhanh **Cử chỉ tay & Vuốt chuyển Slide** |
 | **Chạm chuột mép trên giữa màn hình** | Gọi nhanh menu Dynamic Island |
 
 ---

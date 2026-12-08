@@ -11,6 +11,7 @@ from .paths import app_root, data_root, is_frozen
 YUNET_MODEL = "face_detection_yunet_2023mar.onnx"
 SFACE_MODEL = "face_recognition_sface_2021dec.onnx"
 FACE_LANDMARKER_MODEL = "face_landmarker.task"
+HAND_LANDMARKER_MODEL = "hand_landmarker.task"
 ANTISPOOF_V2_MODEL = "MiniFASNetV2.onnx"
 ANTISPOOF_V1SE_MODEL = "MiniFASNetV1SE.onnx"
 
@@ -29,6 +30,11 @@ MODEL_URLS: dict[str, tuple[str, int]] = {
         "https://storage.googleapis.com/mediapipe-models/"
         "face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
         1_000_000,
+    ),
+    HAND_LANDMARKER_MODEL: (
+        "https://storage.googleapis.com/mediapipe-models/"
+        "hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task",
+        2_000_000,
     ),
     ANTISPOOF_V2_MODEL: (
         "https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx",

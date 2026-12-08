@@ -1,5 +1,5 @@
 ====================================================================
-  FACELOCK AI v1.2.1 - MO KHOA KHUON MAT CHUAN APPLE FACE ID (165 FPS)
+  FACELOCK AI v1.4.0 - FACE ID, LAM MO APPLE & CU CHI VUOT SLIDE (165 FPS)
   Tac gia: mamungthoi-ctrl (https://github.com/mamungthoi-ctrl/FaceLock-AI)
 ====================================================================
 
@@ -18,18 +18,20 @@ thuong va chi tu bat dung luc mo khoa (~1 giay).
    - Nhan nut "Dat ma PIN" (de mo khoa khi phong qua toi).
 
 3. BAT MO KHOA MAN HINH KHOA GOC WINDOWS (Win+L & BAT MAY):
-   - Chuyen sang tab "Man hinh khoa goc (Win+L)".
-   - Nhan "Luu mat khau Windows (Ma hoa DPAPI)" -> nhap mat khau
-     dang nhap Windows cua ban (duoc ma hoa phan cung DPAPI gan voi
-     SID tai khoan, khong bao gio luu dang chu thuan).
+   - Ho tro ca Tai khoan Microsoft ca nhan (MicrosoftAccount) & Tai khoan cuc bo!
+   - Chuyen sang tab "Win+L" -> nhan "Luu mat khau Windows / Microsoft (DPAPI)".
+   - Nhap Email/Mat khau tai khoan Microsoft (khong dung PIN 4 so) hoac mat khau
+     Windows cuc bo (duoc ma hoa phan cung DPAPI gan voi SID tai khoan).
    - Nhan Win + L -> chon "Sign-in options" -> chon "FaceLock AI".
    - O nhap mat khau goc cua Windows LUON duoc giu nguyen lam du phong.
 
-4. CAC PHIM TAT & CHONG NHIN TROM:
-   - Win + L          : Khoa Windows va mo khoa bang khuon mat.
+4. PHIM TAT, LAM MO CHUAN APPLE & CU CHI VUOT SLIDE:
+   - Win + L          : Khoa Windows va mo khoa bang khuon mat (chong video gia 3 lop).
    - Ctrl + Alt + L   : Mo Dynamic Island quet an Face ID (Liquid Glass 165 FPS).
-   - Ctrl + Alt + P   : Bat/Tat nhanh che do CHONG NHIN TROM phia sau (canh bao
-                        gon tren Dynamic Island + tu luu anh, KHONG lam mo man hinh).
+   - Ctrl + Alt + P   : Bat/Tat CHONG NHIN TROM & LAM MO CHUAN APPLE (kinh mo quang hoc
+                        da man hinh, tu ro lai khi nguoi la roi di; nhan Esc de tat nhanh).
+   - Ctrl + Alt + G   : Bat/Tat CU CHI TAY & VUOT CHUYEN SLIDE TRAI/PHAI (PowerPoint/PDF),
+                        Media Play/Pause, Am luong & Phan tich mat (tat ca tat/bat doc lap).
    - Cham chuot vao mep tren giua man hinh de goi lai Dynamic Island.
 
 5. GO CAI DAT SACH SE:
