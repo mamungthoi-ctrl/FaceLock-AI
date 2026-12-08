@@ -878,9 +878,9 @@ def test_apple_frosted_privacy_blur_diffusion_and_overlay() -> None:
 
     frosted = blur_rgb_apple_frosted(doc, intensity_pct=85)
     sharp_after = float(cv2.Laplacian(cv2.cvtColor(frosted, cv2.COLOR_RGB2GRAY), cv2.CV_64F).var())
-    # Apple optical Gaussian blur destroys >95% of fine text edge energy!
+    # Apple optical Gaussian blur destroys >95% of fine text edge energy while staying luminous!
     assert sharp_after < sharp_before * 0.03
-    assert float(np.mean(frosted)) < 180.0
+    assert float(np.mean(frosted)) > 120.0
 
     # Multi-monitor controller smoke test offscreen
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -1032,4 +1032,102 @@ def test_v140_smart_control_and_blur_toggles_preserve_hmac_seal(tmp_path: Path) 
     loaded.hand_gestures_enabled = True
     loaded.gesture_slide_swipe_enabled = False
     loaded.gesture_scroll_enabled = True
+    loaded.privacy_gaze_blur_enabled = True
+    loaded.drowsiness_alert_enabled = True
+    loaded.posture_alert_enabled = True
+    loaded.break_reminder_enabled = True
     assert verify_config_integrity(loaded, key=key, vault_dir=vdir) == (True, "valid")
+
+
+def test_gaze_progressive_privacy_and_custom_zone_styles() -> None:
+    import os
+    from PySide6.QtWidgets import QApplication
+    from face_lock.ui.privacy_blur import (
+        ApplePrivacyBlurController,
+        blur_rgb_apple_frosted,
+        compute_gaze_privacy_intensity,
+    )
+
+    # 1) Gaze-deviation progressive ramp (mladjan/PrivacyScreen + Privacy-Display)
+    assert compute_gaze_privacy_intensity(0.0, 0.0, tolerance_deg=16.0) == 0.0
+    assert compute_gaze_privacy_intensity(12.0, 4.0, tolerance_deg=16.0) == 0.0
+    mid = compute_gaze_privacy_intensity(24.0, 0.0, tolerance_deg=16.0)
+    assert 0.35 < mid < 0.65
+    assert compute_gaze_privacy_intensity(36.0, 0.0, tolerance_deg=16.0) == 1.0
+    # Calibrated angled baseline shifts safe viewing cone cleanly
+    assert compute_gaze_privacy_intensity(20.0, 0.0, baseline_yaw=18.0, tolerance_deg=16.0) == 0.0
+
+    # 2) Luminous Apple Acrylic stays vibrant & bright vs Galaxy S26 OLED Blackout
+    bright_doc = np.full((360, 640, 3), 220, dtype=np.uint8)
+    acrylic = blur_rgb_apple_frosted(bright_doc, intensity_pct=85, style="apple_acrylic")
+    s26 = blur_rgb_apple_frosted(bright_doc, intensity_pct=85, style="s26_blackout")
+    assert float(np.mean(acrylic)) > 140.0  # crisp luminous frost, NOT muddy brown!
+    assert float(np.mean(s26)) < 45.0       # deep OLED privacy blackout
+
+    # 3) Controller handles all shapes (fullscreen, rect, square, circle) + gaze intensity smoothly
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    ctrl = ApplePrivacyBlurController()
+    for shape in ("fullscreen", "zone_rect", "zone_square", "zone_circle"):
+        ctrl.configure(style="apple_acrylic", shape=shape, intensity_pct=85)
+        ctrl.set_gaze_intensity(0.75)
+        assert ctrl.is_active is True
+        ctrl.set_gaze_intensity(0.0)
+    ctrl.close_all()
+
+
+def test_wellness_drowsiness_posture_and_sit_break() -> None:
+    from face_lock.wellness import WellnessMonitor, WellnessSample
+
+    wm = WellnessMonitor(
+        microsleep_sec=1.1,
+        head_nod_sec=0.8,
+        posture_hold_sec=4.0,
+        drowsy_cooldown_sec=5.0,
+        posture_cooldown_sec=10.0,
+        away_reset_sec=60.0,
+    )
+    wm.set_baseline(yaw=0.0, pitch=0.0, roll=0.0, face_cy=0.45, face_scale=0.20)
+
+    # 1) All OFF -> returns disabled snapshot
+    off = wm.update(WellnessSample(detected=True), now=1.0)
+    assert off.any_enabled is False and off.drowsiness_state == "Đã tắt"
+
+    # 2) Microsleep (eyes closed >= 1.1s) -> urgent alert!
+    wm.update(WellnessSample(detected=True, blink_left=0.85, blink_right=0.85), drowsiness_enabled=True, now=10.0)
+    s_ms = wm.update(WellnessSample(detected=True, blink_left=0.85, blink_right=0.85), drowsiness_enabled=True, now=11.3)
+    assert s_ms.alert_kind == "microsleep" and s_ms.alert_urgent is True
+
+    # 3) Head-drop nod + heavy lids >= 0.8s -> head_nod urgent alert!
+    wm.update(WellnessSample(detected=True, blink_left=0.10, blink_right=0.10, pitch_deg=0.0), drowsiness_enabled=True, now=17.0)
+    wm.update(WellnessSample(detected=True, blink_left=0.52, blink_right=0.52, pitch_deg=18.0), drowsiness_enabled=True, now=18.0)
+    s_nod = wm.update(WellnessSample(detected=True, blink_left=0.52, blink_right=0.52, pitch_deg=18.0), drowsiness_enabled=True, now=19.0)
+    assert s_nod.alert_kind == "head_nod" and s_nod.alert_urgent is True
+
+    # 4) Slouching / neck-shoulder strain sustained >= 4.0s -> posture_slouch alert!
+    wm.update(WellnessSample(detected=True, face_cy=0.56, pitch_deg=13.0), posture_enabled=True, now=30.0)
+    s_slouch = wm.update(WellnessSample(detected=True, face_cy=0.56, pitch_deg=13.0), posture_enabled=True, now=34.5)
+    assert s_slouch.alert_kind == "posture_slouch"
+    assert "Mỏi vai" in s_slouch.posture_state or "Gù" in s_slouch.posture_state
+
+    # 5) Prolonged sitting break timer accumulates & triggers at threshold, auto-resets when away!
+    t = 100.0
+    fired_break = False
+    for step in range(650):  # 650 * 1.0s = 10.8 min >= 10 min limit
+        t += 1.0
+        s_brk = wm.update(
+            WellnessSample(detected=True, face_cy=0.45, pitch_deg=0.0),
+            break_reminder_enabled=True,
+            break_interval_min=10,
+            now=t,
+        )
+        if s_brk.alert_kind == "sit_break":
+            fired_break = True
+            break
+    assert fired_break is True
+
+    # Walk away >= 60s -> sit timer auto-resets to 0!
+    wm.update(WellnessSample(detected=False), break_reminder_enabled=True, now=t + 1.0)
+    s_reset = wm.update(WellnessSample(detected=False), break_reminder_enabled=True, now=t + 65.0)
+    assert s_reset.sit_minutes == 0.0

@@ -56,6 +56,7 @@ from ..face_engine import FaceAnalysis
 from ..security import is_startup_enabled, lock_windows_workstation, set_startup_enabled
 from ..smart_control import EyeAnalyticsSnapshot
 from ..system_events import WindowsEventHook
+from ..wellness import WellnessSnapshot
 from ..worker import BiometricPacket, FaceLockWorker, WorkerMode
 from .apple_tokens import AppleColors, AppleToggleRow
 from .dynamic_island import DynamicIslandWindow
@@ -381,11 +382,18 @@ class MainWindow(QMainWindow):
         self._island.gestures_toggle_requested.connect(self._on_toggle_hand_gestures)
         self._island.open_settings_requested.connect(self._restore_window)
 
-        # Apple Frosted Privacy Blur multi-monitor overlay (toggleable ON/OFF!)
+        # Apple Vision / Galaxy S26 Live GPU Privacy Display (toggleable ON/OFF!)
         self._privacy_blur = ApplePrivacyBlurController(parent=self)
+        self._privacy_blur.configure(
+            style=self.config.privacy_blur_style,
+            shape=self.config.privacy_blur_shape,
+            intensity_pct=int(self.config.privacy_blur_intensity),
+            zone_rect=tuple(self.config.privacy_zone_rect[:4]) if len(self.config.privacy_zone_rect) == 4 else None,
+        )
         self._privacy_blur.snoozed.connect(
             lambda sec: self._append_log(f"👁 Tạm hiện rõ màn hình trong {sec:.0f}s (Esc).")
         )
+        self._privacy_blur.zone_saved.connect(self._on_privacy_zone_saved)
 
         # Optional legacy fullscreen lock screen (only used if user turns OFF Dynamic Island)
         self._fullscreen_lock = LockScreenWindow(self.config)
@@ -404,6 +412,9 @@ class MainWindow(QMainWindow):
         self._worker.peeker_updated.connect(self._on_peeker_updated)
         self._worker.peeker_cleared.connect(self._on_peeker_cleared)
         self._worker.eye_analytics_updated.connect(self._on_eye_analytics_updated)
+        self._worker.wellness_updated.connect(self._on_wellness_updated)
+        self._worker.gaze_privacy_changed.connect(self._on_gaze_privacy_changed)
+        self._worker.posture_calibrated_ready.connect(self._on_posture_calibrated)
         self._worker.smart_action_triggered.connect(self._on_smart_action_triggered)
         self._worker.lock_hotkey_pressed.connect(self._on_lock_now)
         self._worker.privacy_guard_hotkey_pressed.connect(self._on_toggle_privacy_guard)
@@ -466,7 +477,14 @@ class MainWindow(QMainWindow):
         return self.config.is_enrolled or self.config.has_pin
 
     def _default_idle_worker_mode(self) -> WorkerMode:
-        if self.config.eye_analytics_enabled or self.config.hand_gestures_enabled:
+        if (
+            self.config.eye_analytics_enabled
+            or self.config.hand_gestures_enabled
+            or self.config.privacy_gaze_blur_enabled
+            or self.config.drowsiness_alert_enabled
+            or self.config.posture_alert_enabled
+            or self.config.break_reminder_enabled
+        ):
             return WorkerMode.SMART_ASSIST
         if self.config.privacy_guard_enabled:
             return WorkerMode.PRIVACY_GUARD
@@ -952,30 +970,68 @@ class MainWindow(QMainWindow):
         f_bio.addRow(btn_clear)
         lay.addWidget(g_bio)
 
-        # Group 2: Anti-Shoulder-Surfing + Apple Frosted Privacy Blur
-        g_pg = QGroupBox("👁 Chống nhìn trộm && Làm mờ Apple")
+        # Group 2: Anti-Shoulder-Surfing + Apple Vision / Galaxy S26 Live GPU Privacy Display
+        g_pg = QGroupBox("👁 Chống nhìn trộm && Privacy Display")
         v_pg = QVBoxLayout(g_pg)
         v_pg.setSpacing(8)
 
         self.chk_privacy_guard = AppleToggleRow(
             "Bật Chống nhìn trộm phía sau (Ctrl+Alt+P)",
-            "Quét nhẹ ~4.5 FPS, phát hiện người đứng sau hoặc người lạ liếc màn hình",
+            "Quét thông minh 5→15 FPS, phát hiện người đứng sau hoặc người lạ nhìn màn hình",
             checked=self.config.privacy_guard_enabled,
             on_toggled=self._on_privacy_guard_toggled,
         )
         v_pg.addWidget(self.chk_privacy_guard)
 
         self.chk_privacy_blur = AppleToggleRow(
-            "Chuẩn làm mờ chống nhìn trộm Apple",
-            "Phủ kính mờ quang học đa màn hình tức thì khi có người nhìn trộm, tự rõ lại khi họ đi",
+            "Làm mờ trực tiếp khi có người nhìn trộm",
+            "Kính mờ GPU Live Acrylic mượt 165 FPS, tự động làm rõ lại ngay khi người lạ đi",
             checked=self.config.privacy_blur_enabled,
             on_toggled=self._on_privacy_blur_toggled,
             accent=AppleColors.SYSTEM_BLUE,
         )
         v_pg.addWidget(self.chk_privacy_blur)
 
+        self.chk_gaze_blur = AppleToggleRow(
+            "Làm mờ tăng dần khi nhìn khỏi màn hình",
+            "Chuẩn PrivacyScreen: quay đầu đi màn hình tự mờ dần, nhìn lại là trong veo (0.18s)",
+            checked=self.config.privacy_gaze_blur_enabled,
+            on_toggled=self._on_gaze_blur_toggled,
+            accent=AppleColors.SYSTEM_INDIGO,
+        )
+        v_pg.addWidget(self.chk_gaze_blur)
+
         f_pg = QFormLayout()
         f_pg.setSpacing(8)
+
+        self.pg_style_combo = QComboBox()
+        self.pg_style_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.pg_style_combo.setMinimumContentsLength(14)
+        self.pg_style_combo.addItem("Kính mờ GPU chuẩn Apple (Live Acrylic)", "apple_acrylic")
+        self.pg_style_combo.addItem("Kính mờ GPU + Tối dịu (Frosted Dim)", "frosted_dim")
+        self.pg_style_combo.addItem("Tối đen OLED góc nghiêng (Galaxy S26)", "s26_blackout")
+        sidx = self.pg_style_combo.findData(self.config.privacy_blur_style)
+        if sidx >= 0:
+            self.pg_style_combo.setCurrentIndex(sidx)
+        self.pg_style_combo.currentIndexChanged.connect(self._on_blur_style_changed)
+        f_pg.addRow("Kiểu làm mờ:", self.pg_style_combo)
+
+        self.pg_shape_combo = QComboBox()
+        self.pg_shape_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.pg_shape_combo.setMinimumContentsLength(14)
+        self.pg_shape_combo.addItem("Toàn màn hình (tất cả màn hình)", "fullscreen")
+        self.pg_shape_combo.addItem("Vùng chữ nhật kéo-thả (Che app riêng)", "zone_rect")
+        self.pg_shape_combo.addItem("Vùng hình vuông kéo-thả", "zone_square")
+        self.pg_shape_combo.addItem("Vùng hình tròn kéo-thả", "zone_circle")
+        shidx = self.pg_shape_combo.findData(self.config.privacy_blur_shape)
+        if shidx >= 0:
+            self.pg_shape_combo.setCurrentIndex(shidx)
+        self.pg_shape_combo.currentIndexChanged.connect(self._on_blur_shape_changed)
+        f_pg.addRow("Vùng che:", self.pg_shape_combo)
 
         blur_row = QHBoxLayout()
         self.sl_blur_intensity = QSlider(Qt.Orientation.Horizontal)
@@ -986,7 +1042,18 @@ class MainWindow(QMainWindow):
         self.sl_blur_intensity.valueChanged.connect(self._on_blur_intensity_changed)
         blur_row.addWidget(self.sl_blur_intensity, 1)
         blur_row.addWidget(self.lbl_blur_intensity)
-        f_pg.addRow("Độ mờ kính Apple:", blur_row)
+        f_pg.addRow("Độ mờ / tối:", blur_row)
+
+        gaze_row = QHBoxLayout()
+        self.sl_gaze_tol = QSlider(Qt.Orientation.Horizontal)
+        self.sl_gaze_tol.setRange(10, 30)
+        self.sl_gaze_tol.setValue(int(self.config.privacy_gaze_tolerance_deg))
+        self.lbl_gaze_tol = QLabel(f"±{int(self.config.privacy_gaze_tolerance_deg)}°")
+        self.lbl_gaze_tol.setStyleSheet("color: #A5B4FC; font-weight: 700; min-width: 40px;")
+        self.sl_gaze_tol.valueChanged.connect(self._on_gaze_tol_changed)
+        gaze_row.addWidget(self.sl_gaze_tol, 1)
+        gaze_row.addWidget(self.lbl_gaze_tol)
+        f_pg.addRow("Góc nhìn chuẩn:", gaze_row)
 
         self.pg_action_combo = QComboBox()
         self.pg_action_combo.setSizeAdjustPolicy(
@@ -1038,9 +1105,15 @@ class MainWindow(QMainWindow):
         v_pg.addWidget(self.chk_pg_capture)
         v_pg.addWidget(self.chk_pg_sound)
 
-        btn_test_blur = QPushButton("👁 Xem thử làm mờ chuẩn Apple (3s)")
+        pg_btns = QHBoxLayout()
+        pg_btns.setSpacing(8)
+        btn_test_blur = QPushButton("👁 Xem thử làm mờ (3.5s)")
         btn_test_blur.clicked.connect(self._on_preview_apple_blur)
-        v_pg.addWidget(btn_test_blur)
+        btn_edit_zone = QPushButton("📐 Đặt vùng che")
+        btn_edit_zone.clicked.connect(self._on_edit_privacy_zone)
+        pg_btns.addWidget(btn_test_blur, 1)
+        pg_btns.addWidget(btn_edit_zone, 1)
+        v_pg.addLayout(pg_btns)
 
         lay.addWidget(g_pg)
 
@@ -1198,10 +1271,91 @@ class MainWindow(QMainWindow):
         v_hand.addLayout(f_sw)
         lay.addWidget(g_hand)
 
+        # Group 3: Ergonomic Wellness (Anti-Drowsiness, Neck-Shoulder Posture & Prolonged Sitting)
+        g_well = QGroupBox("💚 Ngủ gật, Mỏi vai && Giải lao")
+        v_well = QVBoxLayout(g_well)
+        v_well.setSpacing(8)
+
+        # Live Wellness 3-metric bar
+        w_bar = QFrame()
+        w_bar.setObjectName("Card")
+        w_lay = QHBoxLayout(w_bar)
+        w_lay.setContentsMargins(10, 8, 10, 8)
+        w_lay.setSpacing(10)
+
+        def _well_metric(title: str, init_val: str = "Đã tắt") -> QLabel:
+            c = QVBoxLayout()
+            c.setSpacing(2)
+            t = QLabel(title)
+            t.setObjectName("MutedLabel")
+            v = QLabel(init_val)
+            v.setStyleSheet("font-weight: 700; font-size: 12.5px; color: #94A3B8;")
+            c.addWidget(t)
+            c.addWidget(v)
+            w_lay.addLayout(c, 1)
+            return v
+
+        self.lbl_well_drowsy = _well_metric("Tỉnh táo")
+        self.lbl_well_posture = _well_metric("Vai & Cổ")
+        self.lbl_well_sit = _well_metric("Ngồi liên tục")
+        v_well.addWidget(w_bar)
+
+        self.sw_drowsiness = AppleToggleRow(
+            "Chống buồn ngủ / Ngủ gật & Ngáp",
+            "Cảnh báo ngay khi nhắm mắt lâu > 1.15s, gục đầu hoặc ngáp liên tục",
+            checked=self.config.drowsiness_alert_enabled,
+            on_toggled=lambda v: self._on_wellness_toggle("drowsiness_alert_enabled", v),
+            accent=AppleColors.SYSTEM_ORANGE,
+        )
+        self.sw_drowsy_sound = AppleToggleRow(
+            "Phát âm báo đánh thức khi ngủ gật",
+            "Kêu 2 tiếng bíp thanh rõ khi phát hiện nhắm mắt / gục đầu ngủ gật",
+            checked=self.config.drowsiness_sound_enabled,
+            on_toggled=lambda v: self._set_cfg("drowsiness_sound_enabled", v),
+        )
+        self.sw_posture = AppleToggleRow(
+            "Chống mỏi vai / Gù lưng / Ngồi quá sát",
+            "Nhắc chỉnh tư thế khi cúi gù lưng, rướn cổ sát màn hình hoặc nghiêng lệch vai",
+            checked=self.config.posture_alert_enabled,
+            on_toggled=lambda v: self._on_wellness_toggle("posture_alert_enabled", v),
+            accent=AppleColors.SYSTEM_BLUE,
+        )
+        self.sw_break_rem = AppleToggleRow(
+            "Nhắc giải lao khi ngồi lâu",
+            "Tự đếm thời gian ngồi liên tục (tự reset khi bạn đứng dậy rời máy ≥ 3 phút)",
+            checked=self.config.break_reminder_enabled,
+            on_toggled=lambda v: self._on_wellness_toggle("break_reminder_enabled", v),
+        )
+        for w_sw in (self.sw_drowsiness, self.sw_drowsy_sound, self.sw_posture, self.sw_break_rem):
+            v_well.addWidget(w_sw)
+
+        f_well = QFormLayout()
+        f_well.setSpacing(8)
+        self.spin_break_min = QSpinBox()
+        self.spin_break_min.setRange(15, 90)
+        self.spin_break_min.setSingleStep(5)
+        self.spin_break_min.setSuffix(" phút")
+        self.spin_break_min.setValue(int(self.config.break_interval_min))
+        self.spin_break_min.valueChanged.connect(self._on_break_min_changed)
+        f_well.addRow("Nhắc giải lao sau:", self.spin_break_min)
+        v_well.addLayout(f_well)
+
+        well_btns = QHBoxLayout()
+        well_btns.setSpacing(8)
+        btn_cal_posture = QPushButton("🎯 Tư thế chuẩn")
+        btn_cal_posture.setToolTip("Ngồi thẳng lưng thoải mái rồi bấm để lưu góc chuẩn cho Tư thế & Privacy Display")
+        btn_cal_posture.clicked.connect(self._on_calibrate_posture)
+        btn_reset_sit = QPushButton("↻ Reset ngồi")
+        btn_reset_sit.clicked.connect(self._on_reset_break_timer)
+        well_btns.addWidget(btn_cal_posture, 1)
+        well_btns.addWidget(btn_reset_sit, 1)
+        v_well.addLayout(well_btns)
+        lay.addWidget(g_well)
+
         tip = QLabel(
-            "• <b>Tối ưu pin &amp; Camera:</b> Khi tắt cả Chống nhìn trộm, Phân tích mắt và Cử chỉ tay, "
+            "• <b>Tối ưu pin &amp; Camera:</b> Khi tắt hết Chống nhìn trộm, Phân tích mắt, Cử chỉ tay và Sức khỏe, "
             "webcam tự TẮT 100% và chỉ bật đúng lúc quét Face ID.<br>"
-            "• <b>Phím tắt:</b> <code>Ctrl+Alt+G</code> Bật/Tắt nhanh Cử chỉ tay &amp; Vuốt Slide."
+            "• <b>Phím tắt:</b> <code>Ctrl+Alt+P</code> Chống nhìn trộm • <code>Ctrl+Alt+G</code> Cử chỉ tay &amp; Vuốt Slide."
         )
         tip.setWordWrap(True)
         tip.setMinimumWidth(0)
@@ -1343,12 +1497,18 @@ class MainWindow(QMainWindow):
             hooks.append("Sleep/Wake")
         if self.config.idle_lock_enabled:
             hooks.append(f"Rảnh {self.config.idle_timeout_sec}s")
-        if self.config.privacy_guard_enabled:
-            hooks.append("Chống nhìn trộm")
+        if self.config.privacy_guard_enabled or self.config.privacy_gaze_blur_enabled:
+            hooks.append("Privacy Display")
         if self.config.eye_analytics_enabled:
-            hooks.append("Phân tích mắt")
+            hooks.append("Mắt")
         if self.config.hand_gestures_enabled:
-            hooks.append("Cử chỉ tay")
+            hooks.append("Cử chỉ")
+        if (
+            self.config.drowsiness_alert_enabled
+            or self.config.posture_alert_enabled
+            or self.config.break_reminder_enabled
+        ):
+            hooks.append("Sức khỏe")
         self.lbl_sys_badge.setText(" + ".join(hooks) if hooks else "Chỉ khóa thủ công")
         self.lbl_sys_badge.setStyleSheet("font-weight: 700; color: #38BDF8;")
 
@@ -1612,13 +1772,157 @@ class MainWindow(QMainWindow):
     def _on_blur_intensity_changed(self, val: int) -> None:
         self.config.privacy_blur_intensity = int(val)
         self.lbl_blur_intensity.setText(f"{int(val)}%")
+        self._privacy_blur.configure(
+            style=self.config.privacy_blur_style,
+            shape=self.config.privacy_blur_shape,
+            intensity_pct=int(val),
+        )
         self._save()
+
+    def _on_blur_style_changed(self, _idx: int) -> None:
+        val = self.pg_style_combo.currentData()
+        if isinstance(val, str):
+            self.config.privacy_blur_style = val
+            self._privacy_blur.configure(
+                style=val,
+                shape=self.config.privacy_blur_shape,
+                intensity_pct=int(self.config.privacy_blur_intensity),
+            )
+            self._save()
+
+    def _on_blur_shape_changed(self, _idx: int) -> None:
+        val = self.pg_shape_combo.currentData()
+        if isinstance(val, str):
+            self.config.privacy_blur_shape = val
+            self._privacy_blur.configure(
+                style=self.config.privacy_blur_style,
+                shape=val,
+                intensity_pct=int(self.config.privacy_blur_intensity),
+            )
+            self._save()
+
+    def _on_gaze_blur_toggled(self, enabled: bool) -> None:
+        self.config.privacy_gaze_blur_enabled = bool(enabled)
+        self._save()
+        self._refresh_profile_status()
+        if not self._active_lock_ui.is_locked and not self._preview_on:
+            self._worker.set_mode(self._default_idle_worker_mode())
+        if not enabled:
+            self._privacy_blur.set_gaze_intensity(0.0)
+        self._append_log(
+            "🫧 Đã BẬT Làm mờ tự động theo góc nhìn rời màn hình (PrivacyScreen)."
+            if enabled
+            else "⚪ Đã TẮT Làm mờ theo góc nhìn."
+        )
+
+    def _on_gaze_tol_changed(self, val: int) -> None:
+        self.config.privacy_gaze_tolerance_deg = int(val)
+        self.lbl_gaze_tol.setText(f"±{int(val)}°")
+        self._save()
+
+    def _on_gaze_privacy_changed(self, level: float) -> None:
+        if self._active_lock_ui.is_locked:
+            return
+        self._privacy_blur.set_gaze_intensity(level)
+        if level > 0.05:
+            self._island.raise_()
 
     def _on_preview_apple_blur(self) -> None:
         self._privacy_blur.preview_blur(
-            seconds=3.2, intensity_pct=int(self.config.privacy_blur_intensity)
+            seconds=3.5,
+            intensity_pct=int(self.config.privacy_blur_intensity),
+            style=self.config.privacy_blur_style,
+            shape=self.config.privacy_blur_shape,
         )
         self._island.raise_()
+
+    def _on_edit_privacy_zone(self) -> None:
+        shape = self.config.privacy_blur_shape
+        if shape == "fullscreen":
+            shape = "zone_rect"
+            self.config.privacy_blur_shape = shape
+            if hasattr(self, "pg_shape_combo"):
+                idx = self.pg_shape_combo.findData(shape)
+                if idx >= 0:
+                    self.pg_shape_combo.blockSignals(True)
+                    self.pg_shape_combo.setCurrentIndex(idx)
+                    self.pg_shape_combo.blockSignals(False)
+            self._save()
+        self._privacy_blur.start_zone_editor(shape=shape)
+        self._append_log("📐 Đang chỉnh vị trí vùng che — kéo để di chuyển, kéo góc xanh để đổi cỡ, nhấn Esc để lưu.")
+
+    def _on_privacy_zone_saved(self, x: int, y: int, w: int, h: int) -> None:
+        self.config.privacy_zone_rect = [int(x), int(y), int(w), int(h)]
+        self._save()
+
+    def _on_wellness_toggle(self, attr: str, enabled: bool) -> None:
+        setattr(self.config, attr, bool(enabled))
+        self._save()
+        self._refresh_profile_status()
+        if not self._active_lock_ui.is_locked and not self._preview_on:
+            self._worker.set_mode(self._default_idle_worker_mode())
+        any_w = (
+            self.config.drowsiness_alert_enabled
+            or self.config.posture_alert_enabled
+            or self.config.break_reminder_enabled
+        )
+        if not any_w:
+            self._on_wellness_updated(WellnessSnapshot(any_enabled=False))
+
+    def _on_break_min_changed(self, val: int) -> None:
+        self.config.break_interval_min = int(val)
+        self._save()
+
+    def _on_calibrate_posture(self) -> None:
+        # Ensure camera is running briefly if all monitors were off
+        if self._worker.get_mode() == WorkerMode.SLEEP:
+            self._append_log("🎯 Hãy bật ít nhất 1 chế độ (Tư thế vai cổ hoặc Làm mờ theo góc nhìn) rồi bấm Hiệu chỉnh tư thế.")
+            self._island.show_smart_toast("Hiệu chỉnh tư thế", "Hãy bật Tư thế hoặc Mờ theo góc nhìn trước", duration_ms=2200)
+            return
+        self._worker.request_calibrate_posture()
+        self._append_log("🎯 Đang hiệu chỉnh góc nhìn & tư thế ngồi thẳng chuẩn...")
+
+    def _on_posture_calibrated(self, yaw: float, pitch: float, roll: float, cy: float, scale: float) -> None:
+        self.config.posture_calibrated = True
+        self.config.posture_base_yaw = round(yaw, 2)
+        self.config.posture_base_pitch = round(pitch, 2)
+        self.config.posture_base_roll = round(roll, 2)
+        self.config.posture_base_cy = round(cy, 4)
+        self.config.posture_base_scale = round(scale, 4)
+        self._save()
+        self._island.show_smart_toast("Đã lưu tư thế chuẩn", "Áp dụng cho Tư thế & Privacy Display", duration_ms=2000)
+        self._append_log(f"✓ Đã lưu tư thế chuẩn (yaw={yaw:+.1f}°, pitch={pitch:+.1f}°, scale={scale:.3f}).")
+
+    def _on_reset_break_timer(self) -> None:
+        self._worker.request_reset_break_timer()
+        if hasattr(self, "lbl_well_sit"):
+            self.lbl_well_sit.setText(f"0p / {int(self.config.break_interval_min)}p")
+        self._island.show_smart_toast("Đã reset giờ ngồi", "Chúc bạn tiếp tục làm việc hiệu quả!", duration_ms=1600)
+        self._append_log("↻ Đã đặt lại đồng hồ thời gian ngồi liên tục về 0 phút.")
+
+    def _on_wellness_updated(self, snap: WellnessSnapshot) -> None:
+        if not hasattr(self, "lbl_well_drowsy"):
+            return
+        if not snap.any_enabled:
+            for lbl in (self.lbl_well_drowsy, self.lbl_well_posture, self.lbl_well_sit):
+                lbl.setText("Đã tắt")
+                lbl.setStyleSheet("font-weight: 700; font-size: 12.5px; color: #94A3B8;")
+            return
+        d_col = "#30D158" if snap.drowsiness_state == "Tỉnh táo" else ("#FF453A" if "Ngủ" in snap.drowsiness_state or "Gục" in snap.drowsiness_state else "#FF9F0A")
+        self.lbl_well_drowsy.setText(snap.drowsiness_state)
+        self.lbl_well_drowsy.setStyleSheet(f"font-weight: 700; font-size: 12.5px; color: {d_col};")
+
+        p_col = "#30D158" if snap.posture_state == "Chuẩn" else ("#94A3B8" if snap.posture_state in ("Đã tắt", "Đang chờ", "Đang học tư thế...") else "#FF9F0A")
+        self.lbl_well_posture.setText(snap.posture_state)
+        self.lbl_well_posture.setStyleSheet(f"font-weight: 700; font-size: 12.5px; color: {p_col};")
+
+        if self.config.break_reminder_enabled:
+            s_col = "#FF9F0A" if snap.sit_minutes >= snap.break_interval_min else "#64D2FF"
+            self.lbl_well_sit.setText(f"{int(snap.sit_minutes)}p / {snap.break_interval_min}p")
+            self.lbl_well_sit.setStyleSheet(f"font-weight: 700; font-size: 12.5px; color: {s_col};")
+        else:
+            self.lbl_well_sit.setText("Đã tắt")
+            self.lbl_well_sit.setStyleSheet("font-weight: 700; font-size: 12.5px; color: #94A3B8;")
 
     def _on_pg_action_changed(self, _idx: int) -> None:
         val = self.pg_action_combo.currentData()
@@ -1756,10 +2060,20 @@ class MainWindow(QMainWindow):
         self.lbl_eye_health.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {h_col};")
 
     def _on_smart_action_triggered(self, key: str, title: str, subtitle: str) -> None:
-        self._append_log(f"🖐 [{key}] {title} — {subtitle}")
-        if key == "eye_fatigue":
-            if self.config.eye_fatigue_alerts:
-                self._island.show_smart_toast(title, subtitle, is_warning=True, duration_ms=3400)
+        self._append_log(f"✨ [{key}] {title} — {subtitle}")
+        if key.startswith("wellness_urgent_"):
+            self._island.show_smart_toast(title, subtitle, is_warning=True, duration_ms=4200)
+            if self.config.drowsiness_sound_enabled:
+                try:
+                    winsound.Beep(980, 150)
+                    winsound.Beep(1240, 220)
+                except Exception:
+                    try:
+                        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                    except Exception:
+                        pass
+        elif key.startswith("wellness_") or key == "eye_fatigue":
+            self._island.show_smart_toast(title, subtitle, is_warning=True, duration_ms=3600)
         elif self.config.gesture_island_feedback:
             self._island.show_smart_toast(title, subtitle, is_warning=False, duration_ms=1450)
 

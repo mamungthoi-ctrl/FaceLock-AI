@@ -1,5 +1,5 @@
 ====================================================================
-  FACELOCK AI v1.4.0 - FACE ID, LAM MO APPLE & CU CHI VUOT SLIDE (165 FPS)
+  FACELOCK AI v1.5.0 - FACE ID, PRIVACY DISPLAY & CHONG NGU GAT (165 FPS)
   Tac gia: mamungthoi-ctrl (https://github.com/mamungthoi-ctrl/FaceLock-AI)
 ====================================================================
 
@@ -28,10 +28,11 @@ thuong va chi tu bat dung luc mo khoa (~1 giay).
 4. PHIM TAT, LAM MO CHUAN APPLE & CU CHI VUOT SLIDE:
    - Win + L          : Khoa Windows va mo khoa bang khuon mat (chong video gia 3 lop).
    - Ctrl + Alt + L   : Mo Dynamic Island quet an Face ID (Liquid Glass 165 FPS).
-   - Ctrl + Alt + P   : Bat/Tat CHONG NHIN TROM & LAM MO CHUAN APPLE (kinh mo quang hoc
-                        da man hinh, tu ro lai khi nguoi la roi di; nhan Esc de tat nhanh).
+   - Ctrl + Alt + P   : Bat/Tat CHONG NHIN TROM & PRIVACY DISPLAY (kinh mo GPU Live
+                        Acrylic chuan Apple / Galaxy S26 OLED, mo tang dan theo goc nhin,
+                        vung che keo-tha Chu nhat/Vuong/Tron; nhan Esc de hien ro ngay).
    - Ctrl + Alt + G   : Bat/Tat CU CHI TAY & VUOT CHUYEN SLIDE TRAI/PHAI (PowerPoint/PDF),
-                        Media Play/Pause, Am luong & Phan tich mat (tat ca tat/bat doc lap).
+                        Phan tich mat, Chong buon ngu/ngu gat, Moi vai & Nhac giai lao.
    - Cham chuot vao mep tren giua man hinh de goi lai Dynamic Island.
 
 5. GO CAI DAT SACH SE:

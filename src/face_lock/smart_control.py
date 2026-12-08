@@ -137,10 +137,14 @@ class EyeSample:
     detected: bool = False
     blink_left: float = 0.0
     blink_right: float = 0.0
+    jaw_open: float = 0.0
     eye_x: float = 0.0
     eye_y: float = 0.0
     yaw_deg: float = 0.0
     pitch_deg: float = 0.0
+    roll_deg: float = 0.0
+    face_cy: float = 0.48
+    face_scale: float = 0.22
 
 
 @dataclass

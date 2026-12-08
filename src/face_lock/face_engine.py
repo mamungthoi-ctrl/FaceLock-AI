@@ -1235,12 +1235,26 @@ class BiometricFaceEngine:
                     math.atan2(-float(fwd[1]), math.hypot(float(fwd[0]), z_abs))
                 )
 
+        # Head roll, face vertical center (slouch cue) & inter-eye scale (distance-to-screen cue)
+        le_mid_x = 0.5 * (pts[33][0] + pts[133][0])
+        le_mid_y = 0.5 * (pts[33][1] + pts[133][1])
+        re_mid_x = 0.5 * (pts[362][0] + pts[263][0])
+        re_mid_y = 0.5 * (pts[362][1] + pts[263][1])
+        roll_deg = math.degrees(math.atan2(re_mid_y - le_mid_y, max(re_mid_x - le_mid_x, 1e-5)))
+        face_scale = math.hypot(re_mid_x - le_mid_x, re_mid_y - le_mid_y)
+        face_cy = pts[1][1] if len(pts) > 1 else 0.5 * (le_mid_y + re_mid_y)
+        jaw_open = bs_map.get("jawOpen", 0.0)
+
         return EyeSample(
             detected=True,
             blink_left=bl,
             blink_right=br,
+            jaw_open=jaw_open,
             eye_x=eye_x,
             eye_y=eye_y,
             yaw_deg=yaw_deg,
             pitch_deg=pitch_deg,
+            roll_deg=roll_deg,
+            face_cy=face_cy,
+            face_scale=face_scale,
         )

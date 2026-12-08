@@ -34,6 +34,8 @@ from .smart_control import (
     SmartGestureController,
 )
 from .system_events import get_system_idle_seconds
+from .ui.privacy_blur import compute_gaze_privacy_intensity
+from .wellness import WellnessMonitor, WellnessSample, WellnessSnapshot
 
 
 class WorkerMode(str, Enum):
@@ -71,6 +73,9 @@ class FaceLockWorker(QThread):
     peeker_updated = Signal(str)              # (updated_reason)
     peeker_cleared = Signal()                 # peeker walked away -> auto-hide alert
     eye_analytics_updated = Signal(object)    # EyeAnalyticsSnapshot
+    wellness_updated = Signal(object)         # WellnessSnapshot
+    gaze_privacy_changed = Signal(float)      # progressive [0.0..1.0] blur intensity
+    posture_calibrated_ready = Signal(float, float, float, float, float)  # yaw,pitch,roll,cy,scale
     smart_action_triggered = Signal(str, str, str)  # (action_key, title, subtitle)
     lock_hotkey_pressed = Signal()            # global Ctrl+Alt+L
     privacy_guard_hotkey_pressed = Signal()   # global Ctrl+Alt+P
@@ -95,6 +100,17 @@ class FaceLockWorker(QThread):
             confirm_delay_sec=max(0.25, config.privacy_guard_delay_ms / 1000.0)
         )
         self._eye_analytics = FaceLockEyeAnalytics()
+        self._wellness = WellnessMonitor()
+        if config.posture_calibrated:
+            self._wellness.set_baseline(
+                config.posture_base_yaw,
+                config.posture_base_pitch,
+                config.posture_base_roll,
+                config.posture_base_cy,
+                config.posture_base_scale,
+            )
+        self._calibrate_posture_req = False
+        self._reset_break_req = False
         self._gesture_ctrl = SmartGestureController(
             config=config,
             on_action=self._on_smart_action,
@@ -103,6 +119,8 @@ class FaceLockWorker(QThread):
         self._last_pg_id_check_ts: float = 0.0
         self._last_pg_run_ts: float = 0.0
         self._last_eye_emit_ts: float = 0.0
+        self._last_wellness_emit_ts: float = 0.0
+        self._last_gaze_level: float = 0.0
         self._last_peeker_save_ts: float = -100.0
         self._scan_deadline: float = 0.0
         self._peek_deadline: float = 0.0
@@ -146,6 +164,14 @@ class FaceLockWorker(QThread):
             self._pg_tracker.confirm_delay_sec = max(
                 0.25, float(self.config.privacy_guard_delay_ms) / 1000.0
             )
+
+    def request_calibrate_posture(self) -> None:
+        with self._lock:
+            self._calibrate_posture_req = True
+
+    def request_reset_break_timer(self) -> None:
+        with self._lock:
+            self._reset_break_req = True
 
     def _on_smart_action(self, key: str, title: str, subtitle: str) -> None:
         self.smart_action_triggered.emit(key, title, subtitle)
@@ -254,6 +280,13 @@ class FaceLockWorker(QThread):
                     self._mode_changed = False
                     need_restart = self._camera_restart
                     self._camera_restart = False
+                    want_cal_posture = self._calibrate_posture_req
+                    self._calibrate_posture_req = False
+                    want_reset_break = self._reset_break_req
+                    self._reset_break_req = False
+
+                if want_reset_break:
+                    self._wellness.reset_break_timer()
 
                 now = time.monotonic()
 
@@ -305,6 +338,9 @@ class FaceLockWorker(QThread):
                     if hand_tracker is not None and not self.config.hand_gestures_enabled:
                         hand_tracker.close()
                         hand_tracker = None
+                    if self._last_gaze_level > 0.0:
+                        self._last_gaze_level = 0.0
+                        self.gaze_privacy_changed.emit(0.0)
                     reason = (
                         "Màn hình khóa đang ngủ (chạm phím/chuột để quét)"
                         if mode == WorkerMode.LOCKED_STANDBY
@@ -366,8 +402,8 @@ class FaceLockWorker(QThread):
                     last_error = None
                     on_label = {
                         WorkerMode.LOCKED_SCAN: "Đang quét FaceID mở khóa",
-                        WorkerMode.PRIVACY_GUARD: "Chống nhìn trộm phía sau (~4 FPS)",
-                        WorkerMode.SMART_ASSIST: "Phân tích Mắt / Cử chỉ tay (đang bật)",
+                        WorkerMode.PRIVACY_GUARD: "Chống nhìn trộm phía sau (5→15 FPS)",
+                        WorkerMode.SMART_ASSIST: "Mắt, Sức khỏe, Privacy Display / Cử chỉ tay",
                         WorkerMode.ATTENTION_PEEK: "Đang liếc kiểm tra chú ý (1.8s)",
                         WorkerMode.ENROLL: "Đang đăng ký 5 góc khuôn mặt",
                         WorkerMode.PREVIEW: "Đang xem thử nhận diện",
@@ -389,10 +425,11 @@ class FaceLockWorker(QThread):
                     continue
                 last_frame_id = pkt.frame_id
 
-                # --- SMART_ASSIST: Shared-camera Eye Analytics + Hand Gestures (+ Privacy Guard!) ---
+                # --- SMART_ASSIST: Shared-camera Privacy Display + Eye + Wellness + Hand Gestures ---
                 if mode == WorkerMode.SMART_ASSIST:
-                    # 1) Optional Privacy Guard throttled cleanly to ~4.5 Hz on the SAME camera stream
-                    if self.config.privacy_guard_enabled and (now - self._last_pg_run_ts) >= 0.22:
+                    # 1) Optional Privacy Guard (adaptive burst 5->15 Hz when confirming peeker!)
+                    pg_interval = 0.075 if self._pg_tracker._peeker_since is not None else 0.20
+                    if self.config.privacy_guard_enabled and (now - self._last_pg_run_ts) >= pg_interval:
                         self._last_pg_run_ts = now
                         do_id_check = (
                             self._pg_tracker.is_alert_active
@@ -420,13 +457,66 @@ class FaceLockWorker(QThread):
                             self._last_pg_reason = ""
                             self.peeker_cleared.emit()
 
-                    # 2) Optional Eye Analytics (reuses FaceLandmarker already in RAM!)
-                    if self.config.eye_analytics_enabled:
-                        eye_sample = engine.analyze_eyes_fast(
+                    # 2) Shared FaceLandmarker pass for Eye Analytics + Gaze Privacy + Ergonomic Wellness!
+                    any_wellness = (
+                        self.config.drowsiness_alert_enabled
+                        or self.config.posture_alert_enabled
+                        or self.config.break_reminder_enabled
+                    )
+                    need_face_mesh = (
+                        self.config.eye_analytics_enabled
+                        or self.config.privacy_gaze_blur_enabled
+                        or any_wellness
+                        or want_cal_posture
+                    )
+                    eye_sample = (
+                        engine.analyze_eyes_fast(
                             pkt.frame_bgr,
                             is_mirrored=self.config.flip_horizontal,
                             low_light_boost=self.config.low_light_boost,
                         )
+                        if need_face_mesh
+                        else None
+                    )
+
+                    if want_cal_posture and eye_sample is not None and eye_sample.detected:
+                        self._wellness.set_baseline(
+                            eye_sample.yaw_deg,
+                            eye_sample.pitch_deg,
+                            eye_sample.roll_deg,
+                            eye_sample.face_cy,
+                            eye_sample.face_scale,
+                        )
+                        self.posture_calibrated_ready.emit(
+                            eye_sample.yaw_deg,
+                            eye_sample.pitch_deg,
+                            eye_sample.roll_deg,
+                            eye_sample.face_cy,
+                            eye_sample.face_scale,
+                        )
+
+                    # 2a) Gaze-Based Progressive Privacy Display (mladjan/PrivacyScreen + Privacy-Display!)
+                    if self.config.privacy_gaze_blur_enabled and eye_sample is not None:
+                        if eye_sample.detected:
+                            g_lvl = compute_gaze_privacy_intensity(
+                                eye_sample.yaw_deg,
+                                eye_sample.pitch_deg,
+                                baseline_yaw=self._wellness.base_yaw,
+                                baseline_pitch=self._wellness.base_pitch,
+                                tolerance_deg=float(self.config.privacy_gaze_tolerance_deg),
+                            )
+                        else:
+                            # User walked away or turned completely out of view -> smoothly obscure
+                            g_lvl = 0.95
+                        if abs(g_lvl - self._last_gaze_level) >= 0.025 or (g_lvl == 0.0 and self._last_gaze_level > 0.0):
+                            self._last_gaze_level = g_lvl
+                            self.gaze_privacy_changed.emit(g_lvl)
+                    elif self._last_gaze_level > 0.0:
+                        self._last_gaze_level = 0.0
+                        self.gaze_privacy_changed.emit(0.0)
+
+                    # 2b) Eye Analytics (BPM, gaze, openness, dry-eye & optional wink slide)
+                    if self.config.eye_analytics_enabled and eye_sample is not None:
                         eye_snap = self._eye_analytics.update(
                             eye_sample,
                             enabled=True,
@@ -449,6 +539,41 @@ class FaceLockWorker(QThread):
                         self._last_eye_emit_ts = now
                         self.eye_analytics_updated.emit(EyeAnalyticsSnapshot(enabled=False))
 
+                    # 2c) Ergonomic Wellness (Anti-Drowsiness, Neck-Shoulder Posture & Sit-Break!)
+                    if any_wellness and eye_sample is not None:
+                        w_sample = WellnessSample(
+                            detected=eye_sample.detected,
+                            blink_left=eye_sample.blink_left,
+                            blink_right=eye_sample.blink_right,
+                            jaw_open=eye_sample.jaw_open,
+                            yaw_deg=eye_sample.yaw_deg,
+                            pitch_deg=eye_sample.pitch_deg,
+                            roll_deg=eye_sample.roll_deg,
+                            face_cy=eye_sample.face_cy,
+                            face_scale=eye_sample.face_scale,
+                        )
+                        w_snap = self._wellness.update(
+                            w_sample,
+                            drowsiness_enabled=self.config.drowsiness_alert_enabled,
+                            posture_enabled=self.config.posture_alert_enabled,
+                            break_reminder_enabled=self.config.break_reminder_enabled,
+                            break_interval_min=self.config.break_interval_min,
+                            now=now,
+                        )
+                        if w_snap.alert_kind:
+                            key_tag = (
+                                f"wellness_urgent_{w_snap.alert_kind}"
+                                if w_snap.alert_urgent
+                                else f"wellness_{w_snap.alert_kind}"
+                            )
+                            self.smart_action_triggered.emit(key_tag, w_snap.alert_title, w_snap.alert_msg)
+                        if (now - self._last_wellness_emit_ts) >= 0.30:
+                            self._last_wellness_emit_ts = now
+                            self.wellness_updated.emit(w_snap)
+                    elif (now - self._last_wellness_emit_ts) >= 0.85:
+                        self._last_wellness_emit_ts = now
+                        self.wellness_updated.emit(WellnessSnapshot(any_enabled=False))
+
                     # 3) Optional Hand Gestures / Air-Swipe Slide (lazy-loaded ONLY when enabled!)
                     if self.config.hand_gestures_enabled:
                         if hand_tracker is None:
@@ -470,7 +595,7 @@ class FaceLockWorker(QThread):
                     time.sleep(0.032)
                     continue
 
-                # --- PRIVACY_GUARD: Lightweight ~4.5 FPS shoulder-surfing watcher ---
+                # --- PRIVACY_GUARD: Adaptive 5->15 FPS shoulder-surfing watcher (PrivacyScreen burst!) ---
                 if mode == WorkerMode.PRIVACY_GUARD:
                     do_id_check = (
                         self._pg_tracker.is_alert_active
@@ -513,7 +638,7 @@ class FaceLockWorker(QThread):
                                 self._idle_snooze_until = now + 15.0
                                 self.idle_lock_triggered.emit("idle_away")
 
-                    time.sleep(0.20)
+                    time.sleep(0.065 if self._pg_tracker._peeker_since is not None else 0.19)
                     continue
 
                 # --- ATTENTION_PEEK: 1.8s glance (if owner is watching video -> stay awake!) ---

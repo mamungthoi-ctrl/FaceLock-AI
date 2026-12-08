@@ -62,14 +62,32 @@ class FaceLockConfig:
     # Intruder capture (only during active FaceID scan bursts on lock screen)
     capture_intruders: bool = True
 
-    # --- Anti-Shoulder-Surfing (Chống nhìn trộm phía sau — OFF by default!) ---
+    # --- Anti-Shoulder-Surfing & Privacy Display (PrivacyScreen + Galaxy S26 style) ---
     privacy_guard_enabled: bool = False
     privacy_guard_action: str = "island_alert"  # "apple_blur", "island_alert", or "windows_lock"
-    privacy_blur_enabled: bool = True           # Independent Apple Frosted Privacy Blur toggle!
-    privacy_blur_intensity: int = 85            # Apple Gaussian Frost intensity [40..100]
+    privacy_blur_enabled: bool = True           # Independent Apple Privacy Blur toggle!
+    privacy_blur_style: str = "apple_acrylic"   # "apple_acrylic" | "frosted_dim" | "s26_blackout"
+    privacy_blur_shape: str = "fullscreen"      # "fullscreen" | "zone_rect" | "zone_square" | "zone_circle"
+    privacy_zone_rect: list[int] = field(default_factory=lambda: [320, 180, 560, 360])
+    privacy_blur_intensity: int = 85            # Privacy blur / dim intensity [40..100]
+    privacy_gaze_blur_enabled: bool = False     # Progressive blur when looking away (mladjan/PrivacyScreen)
+    privacy_gaze_tolerance_deg: int = 16        # Safe viewing cone tolerance (+/- deg)
     privacy_guard_capture: bool = True
     privacy_guard_sound: bool = True
     privacy_guard_delay_ms: int = 650
+
+    # --- Ergonomic Wellness: Anti-Drowsiness, Neck-Shoulder Posture & Sit-Break (ALL toggleable!) ---
+    drowsiness_alert_enabled: bool = False      # Microsleep, head-nod & frequent yawning wake alerts
+    drowsiness_sound_enabled: bool = True       # Urgent gentle wake chime on drowsiness
+    posture_alert_enabled: bool = False         # Slouching, forward-head too close & neck-tilt alerts
+    break_reminder_enabled: bool = False        # Prolonged sitting ergonomic stretch/break reminder
+    break_interval_min: int = 45                # Sit-break interval in minutes [15..90]
+    posture_calibrated: bool = False
+    posture_base_yaw: float = 0.0
+    posture_base_pitch: float = 0.0
+    posture_base_roll: float = 0.0
+    posture_base_cy: float = 0.48
+    posture_base_scale: float = 0.22
 
     # --- Fused Smart Control: Eye Analytics & Air-Swipe Slide Gestures (ALL independently toggleable!) ---
     eye_analytics_enabled: bool = False         # Real-time eye analytics (BPM, gaze, PERCLOS)

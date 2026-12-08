@@ -84,6 +84,7 @@ a_gui = Analysis(
         "face_lock.security",
         "face_lock.smart_control",
         "face_lock.system_events",
+        "face_lock.wellness",
         "face_lock.worker",
         "face_lock.ui.apple_tokens",
         "face_lock.ui.dynamic_island",
