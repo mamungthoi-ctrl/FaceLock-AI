@@ -799,8 +799,8 @@ class MainWindow(QMainWindow):
             on_toggled=self._on_island_dots_toggled,
         )
         self.chk_island_auto = AppleToggleRow(
-            "Tự động ẩn hoàn toàn khi rảnh",
-            "Tắt để Island luôn nổi gọn mép trên như DynamicRust; bật để tự ẩn sau vài giây",
+            "Tự động ẩn khi thật sự rảnh (không có nhạc)",
+            "Tắt để Island luôn nổi gọn mép trên; bật để tự ẩn lúc không phát nhạc / không bấm giờ",
             checked=self.config.island_auto_hide,
             on_toggled=self._on_island_autohide_toggled,
         )
@@ -817,8 +817,8 @@ class MainWindow(QMainWindow):
             on_toggled=lambda v: self._on_island_visual_toggle("island_fullscreen_autohide", v),
         )
         self.sw_island_ghost = AppleToggleRow(
-            "Ghost Mode (Ẩn khỏi OBS & chụp màn hình)",
-            "Dùng WDA_EXCLUDEFROMCAPTURE: chỉ mắt bạn thấy Island, quay video/share sẽ trong suốt",
+            "Ghost Mode (Ẩn khỏi OBS & quay màn hình)",
+            "WDA_EXCLUDEFROMCAPTURE: chỉ mắt bạn thấy (TẮT nếu bạn muốn quay video / chụp thấy Island)",
             checked=self.config.island_ghost_mode,
             on_toggled=lambda v: self._on_island_visual_toggle("island_ghost_mode", v),
             accent=AppleColors.SYSTEM_ORANGE,

@@ -259,9 +259,73 @@ def set_window_ghost_mode(hwnd: int, enabled: bool) -> bool:
         return False
 
 
-def is_foreground_fullscreen() -> bool:
-    """Ultra-fast (<0.2ms) check whether another app/game/video currently occupies fullscreen."""
+def ensure_window_topmost(hwnd: int, no_activate: bool = True) -> bool:
+    """Assert HWND_TOPMOST without stealing keyboard/mouse focus from the active Windows app."""
+    if not hwnd:
+        return False
     try:
+        u32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_NOACTIVATE = 0x08000000
+        ex = int(u32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE))
+        if no_activate and not (ex & WS_EX_NOACTIVATE):
+            u32.SetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE, ex | WS_EX_NOACTIVATE)
+        elif not no_activate and (ex & WS_EX_NOACTIVATE):
+            u32.SetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE)
+
+        HWND_TOPMOST = wintypes.HWND(-1)
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        return bool(
+            u32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        )
+    except Exception:
+        return False
+
+
+_NON_FULLSCREEN_SHELL_CLASSES = frozenset(
+    {
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "XamlExplorerHostIslandWindow",
+        "ForegroundStaging",
+        "MultitaskingViewFrame",
+        "Shell_InputSwitchTopLevelWindow",
+        "TaskListThumbnailWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "ControlCenterWindow",
+    }
+)
+
+
+def is_foreground_fullscreen() -> bool:
+    """Ultra-fast (<0.2ms) check whether a REAL fullscreen game/video/presentation is active.
+
+    Never false-triggers on maximized Chrome/apps, Start Menu, Search, or Windows 11 shell overlays.
+    """
+    try:
+        # 1) Official Windows Shell notification state catches exclusive D3D games & presentations!
+        try:
+            qstate = ctypes.c_int(0)
+            hr = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(qstate))
+            if hr == 0 and qstate.value in (3, 4):  # QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
+                return True
+        except Exception:
+            pass
+
         u32 = ctypes.windll.user32
         fg = u32.GetForegroundWindow()
         if not fg:
@@ -273,7 +337,7 @@ def is_foreground_fullscreen() -> bool:
 
         cls_buf = ctypes.create_unicode_buffer(64)
         u32.GetClassNameW(wintypes.HWND(fg), cls_buf, 64)
-        if cls_buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow"):
+        if cls_buf.value in _NON_FULLSCREEN_SHELL_CLASSES:
             return False
 
         rect = wintypes.RECT()
@@ -297,7 +361,7 @@ def is_foreground_fullscreen() -> bool:
             return False
 
         mr = mi.rcMonitor
-        # Must cover full monitor rect (including taskbar area) AND not be a normal maximized window
+        # Must cover the ENTIRE monitor including the taskbar area (maximized windows stop above taskbar!)
         covers_all = (
             rect.left <= mr.left + 2
             and rect.top <= mr.top + 2
@@ -516,25 +580,41 @@ def draw_liquid_glass_surface(
     if backdrop is not None and not backdrop.isNull():
         cw, ch = canvas_size
         p.drawPixmap(QRectF(0.0, 0.0, float(cw), float(ch)), backdrop, QRectF(backdrop.rect()))
-        # Preset-tuned translucent veil (keeps desktop bloom luminous & legible!)
+        # Adaptive contrast protection on bright/white apps (Chrome light theme, Word, Explorer!)
+        bright_boost = 0
+        try:
+            tiny = backdrop.toImage().scaled(6, 4)
+            lum_sum = 0
+            cnt = max(1, tiny.width() * tiny.height())
+            for ty in range(tiny.height()):
+                for tx in range(tiny.width()):
+                    qc = tiny.pixelColor(tx, ty)
+                    lum_sum += (qc.red() * 3 + qc.green() * 6 + qc.blue()) // 10
+            avg_lum = lum_sum / float(cnt)
+            if avg_lum > 125.0:
+                bright_boost = int(min(82.0, (avg_lum - 125.0) * 0.72))
+        except Exception:
+            bright_boost = 0
+
+        # Preset-tuned translucent veil (keeps desktop bloom luminous & white text always legible!)
         if preset == "crystal":
-            a_top, a_mid, a_bot = int(52 * op_scale), int(68 * op_scale), int(86 * op_scale)
+            a_top, a_mid, a_bot = int(52 * op_scale) + bright_boost, int(68 * op_scale) + bright_boost, int(86 * op_scale) + bright_boost
             c_top, c_mid, c_bot = (55, 72, 102), (24, 34, 52), (14, 20, 34)
         elif preset == "frosted":
-            a_top, a_mid, a_bot = int(112 * op_scale), int(126 * op_scale), int(142 * op_scale)
+            a_top, a_mid, a_bot = int(112 * op_scale) + int(bright_boost * 0.75), int(126 * op_scale) + int(bright_boost * 0.75), int(142 * op_scale) + int(bright_boost * 0.75)
             c_top, c_mid, c_bot = (62, 72, 92), (34, 40, 54), (20, 24, 34)
         elif preset == "smoked":
-            a_top, a_mid, a_bot = int(182 * op_scale), int(202 * op_scale), int(218 * op_scale)
+            a_top, a_mid, a_bot = int(182 * op_scale) + int(bright_boost * 0.35), int(202 * op_scale) + int(bright_boost * 0.35), int(218 * op_scale) + int(bright_boost * 0.35)
             c_top, c_mid, c_bot = (26, 28, 36), (14, 15, 20), (8, 9, 13)
         else:
             # "liquid" — DynamicRust signature luminous translucent glass!
-            a_top, a_mid, a_bot = int(84 * op_scale), int(102 * op_scale), int(124 * op_scale)
+            a_top, a_mid, a_bot = int(84 * op_scale) + bright_boost, int(102 * op_scale) + bright_boost, int(124 * op_scale) + bright_boost
             c_top, c_mid, c_bot = (46, 62, 92), (22, 30, 48), (12, 17, 29)
 
         tint = QLinearGradient(ir.left(), ir.top(), ir.left(), ir.bottom())
-        tint.setColorAt(0.0, QColor(c_top[0], c_top[1], c_top[2], min(245, a_top)))
-        tint.setColorAt(0.45, QColor(c_mid[0], c_mid[1], c_mid[2], min(248, a_mid)))
-        tint.setColorAt(1.0, QColor(c_bot[0], c_bot[1], c_bot[2], min(250, a_bot)))
+        tint.setColorAt(0.0, QColor(c_top[0], c_top[1], c_top[2], min(232, a_top)))
+        tint.setColorAt(0.45, QColor(c_mid[0], c_mid[1], c_mid[2], min(238, a_mid)))
+        tint.setColorAt(1.0, QColor(c_bot[0], c_bot[1], c_bot[2], min(244, a_bot)))
         p.fillRect(ir, tint)
     else:
         # Crisp luminous fallback when offscreen / no live backdrop

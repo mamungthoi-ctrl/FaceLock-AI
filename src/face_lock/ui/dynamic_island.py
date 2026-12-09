@@ -76,6 +76,7 @@ from .apple_tokens import (
     draw_sf_checkmark_badge,
     draw_sf_faceid,
     draw_sf_symbol,
+    ensure_window_topmost,
     get_monitor_refresh_hz,
     is_foreground_fullscreen,
     set_window_ghost_mode,
@@ -130,8 +131,8 @@ class DynamicIslandWindow(QWidget):
     position_saved = Signal(int)
 
     CANVAS_W = 540
-    CANVAS_H = 266
-    TOP_MARGIN = 6
+    CANVAS_H = 272
+    TOP_MARGIN = 0
 
     def __init__(self, config: FaceLockConfig, parent=None) -> None:
         super().__init__(parent)
@@ -255,6 +256,7 @@ class DynamicIslandWindow(QWidget):
         self._edge_timer.timeout.connect(self._poll_cursor_and_fullscreen)
         self._edge_timer.start(40)
         self._last_fs_check_ts: float = 0.0
+        self._last_topmost_ts: float = 0.0
 
         # Background WinRT SMTC Media + Synced Lyrics + CoreAudio Volume + Telemetry worker
         self._services = IslandServicesWorker(self.config, parent=self)
@@ -385,18 +387,21 @@ class DynamicIslandWindow(QWidget):
             self._lyrics_lines = []
             self._lyrics_key = ""
 
-        # Auto-select Media page when fresh playback starts while on default FaceLock page
-        if snap.has_media and snap.is_playing and not was_playing:
-            if self._page == "facelock":
+        # Auto-wake & keep compact pill visible whenever music is playing!
+        if snap.has_media and snap.is_playing:
+            if not was_playing and self._page == "facelock":
                 self._page = "media"
             if (
                 self.config.use_dynamic_island
+                and self.config.island_media_enabled
                 and not self._is_locked
                 and not self._fullscreen_suppressed
-                and self._state == IslandState.HIDDEN
-                and not self.config.island_auto_hide
             ):
-                self._set_state(IslandState.IDLE)
+                if self._state == IslandState.HIDDEN:
+                    self._revert_timer.stop()
+                    self._set_state(IslandState.IDLE)
+                elif self._state == IslandState.IDLE:
+                    self._revert_timer.stop()
 
         if self._state == IslandState.IDLE:
             self._recompute_dynamic_dims()
@@ -451,11 +456,21 @@ class DynamicIslandWindow(QWidget):
     def state(self) -> IslandState:
         return self._state
 
+    def _has_live_activity(self) -> bool:
+        """True while music is playing, Focus Timer is counting, or Camera/Privacy Guard is active."""
+        return bool(
+            (self.config.island_media_enabled and self._media.has_media and self._media.is_playing)
+            or self._timer_running
+            or self._camera_on
+            or self._privacy_guard_on
+        )
+
     def apply_visual_settings(self, flash_preview: bool = False) -> None:
         """Immediately apply Liquid Glass preset, opacity, Ghost Mode, and layout changes."""
         if self.isVisible():
             set_window_ghost_mode(int(self.winId()), bool(self.config.island_ghost_mode))
-            self._refresh_localized_backdrop(force=True)
+            self._refresh_localized_backdrop(force=True, allow_hide=True)
+            ensure_window_topmost(int(self.winId()), no_activate=(self._state != IslandState.SCANNING_PIN))
         self._recompute_dynamic_dims()
         if flash_preview and self.config.use_dynamic_island and not self._is_locked:
             if self._state == IslandState.HIDDEN:
@@ -467,7 +482,8 @@ class DynamicIslandWindow(QWidget):
         self.config.island_pos_x = 0
         self._position_top_center()
         if self.isVisible():
-            self._refresh_localized_backdrop(force=True)
+            self._refresh_localized_backdrop(force=True, allow_hide=True)
+            ensure_window_topmost(int(self.winId()), no_activate=(self._state != IslandState.SCANNING_PIN))
             self.update()
         self.position_saved.emit(0)
 
@@ -495,15 +511,20 @@ class DynamicIslandWindow(QWidget):
         y = geo.top() + self.TOP_MARGIN
         self.move(x, y)
 
-    def _refresh_localized_backdrop(self, force: bool = False) -> None:
+    def _refresh_localized_backdrop(self, force: bool = False, allow_hide: bool = False) -> None:
+        """Capture blurred desktop refraction behind the Island WITHOUT flickering visible windows!"""
         now = time.monotonic()
-        if not force and (now - self._last_backdrop_ts) < 0.65:
+        if not force and (now - self._last_backdrop_ts) < 0.85:
             return
         scr = QApplication.primaryScreen()
         if scr is None:
             return
         was_vis = self.isVisible()
-        if was_vis:
+        # NEVER hide/show an already visible window during hover/morph (causes blink + hover drop!)
+        if was_vis and not allow_hide:
+            if self._backdrop is not None and not self._backdrop.isNull():
+                return
+        if was_vis and allow_hide:
             self.hide()
         self._backdrop = capture_localized_glass_backdrop(
             scr,
@@ -514,9 +535,10 @@ class DynamicIslandWindow(QWidget):
             preset=str(getattr(self.config, "island_glass_preset", "liquid")),
         )
         self._last_backdrop_ts = now
-        if was_vis:
+        if was_vis and allow_hide:
             self.show()
             set_window_ghost_mode(int(self.winId()), bool(self.config.island_ghost_mode))
+            ensure_window_topmost(int(self.winId()), no_activate=(self._state != IslandState.SCANNING_PIN))
             self.raise_()
 
     def _island_rect(self) -> QRectF:
@@ -544,10 +566,10 @@ class DynamicIslandWindow(QWidget):
         w, h, r = _STATE_DIMS[st]
 
         if st == IslandState.HIDDEN and self.config.island_edge_lip_autohide and self.config.use_dynamic_island and not self._fullscreen_suppressed:
-            # Subtle DynamicRust top-edge translucent lip!
-            self._tgt_w, self._tgt_h, self._tgt_r = 96.0, 6.0, 3.0
-            self._tgt_y = 0.0
-            self._tgt_alpha = 0.72
+            # Crisp smoked-crystal top-edge lip (clearly visible on BOTH light Chrome & dark desktop!)
+            self._tgt_w, self._tgt_h, self._tgt_r = 104.0, 6.0, 3.0
+            self._tgt_y = 2.0
+            self._tgt_alpha = 0.88
             return
 
         if st == IslandState.IDLE:
@@ -604,12 +626,14 @@ class DynamicIslandWindow(QWidget):
                 and self.config.use_dynamic_island
                 and not self._fullscreen_suppressed
             ):
-                self._tgt_y = 0.0
-                self._tgt_alpha = 0.72
+                self._tgt_y = 2.0
+                self._tgt_alpha = 0.88
                 if not self.isVisible():
                     self._position_top_center()
+                    self._refresh_localized_backdrop(force=True, allow_hide=False)
                     self.show()
                     set_window_ghost_mode(int(self.winId()), bool(self.config.island_ghost_mode))
+                    ensure_window_topmost(int(self.winId()), no_activate=True)
             else:
                 self._tgt_y = -48.0
                 self._tgt_alpha = 0.0
@@ -618,17 +642,21 @@ class DynamicIslandWindow(QWidget):
             self._spring = (
                 APPLE_SPRING_BOUNCY if new_state == IslandState.VERIFIED else APPLE_SPRING_SNAPPY
             )
-            self._tgt_y = 8.0
+            self._tgt_y = 10.0
             self._tgt_alpha = 1.0
-            if was_hidden:
+            if not self.isVisible():
                 self._position_top_center()
-                self._refresh_localized_backdrop(force=True)
-                self._cur_y = -42.0 if not self.isVisible() else self._cur_y
-                self._cur_alpha = 0.0 if not self.isVisible() else self._cur_alpha
+                self._refresh_localized_backdrop(force=True, allow_hide=False)
+                self._cur_y = -36.0
+                self._cur_alpha = 0.0
                 self.show()
                 set_window_ghost_mode(int(self.winId()), bool(self.config.island_ghost_mode))
-            elif new_state == IslandState.MENU:
-                self._refresh_localized_backdrop(force=False)
+            elif was_hidden and (self._backdrop is None or self._backdrop.isNull()):
+                self._refresh_localized_backdrop(force=True, allow_hide=False)
+            ensure_window_topmost(
+                int(self.winId()),
+                no_activate=(new_state != IslandState.SCANNING_PIN),
+            )
             self.raise_()
 
         self._ensure_anim_running()
@@ -678,7 +706,7 @@ class DynamicIslandWindow(QWidget):
         if not self.config.use_dynamic_island or self._fullscreen_suppressed:
             self._set_state(IslandState.HIDDEN)
             return
-        if not self.config.island_auto_hide:
+        if not self.config.island_auto_hide or self._has_live_activity():
             self._set_state(IslandState.IDLE)
             return
         if flash_briefly:
@@ -950,6 +978,14 @@ class DynamicIslandWindow(QWidget):
         if self._fullscreen_suppressed:
             return
 
+        # 2b) Periodically re-assert HWND_TOPMOST (NOACTIVATE) so opening ANY Windows app never buries the Island!
+        if self.isVisible() and (now - self._last_topmost_ts) >= 0.65:
+            self._last_topmost_ts = now
+            ensure_window_topmost(
+                int(self.winId()),
+                no_activate=(self._state != IslandState.SCANNING_PIN),
+            )
+
         scr = QApplication.primaryScreen()
         if scr is None:
             return
@@ -958,8 +994,23 @@ class DynamicIslandWindow(QWidget):
         center_x = geo.center().x() + self._x_offset
         local_pt = QPointF(pos.x() - self.x(), pos.y() - self.y())
 
-        in_top_bezel = abs(pos.x() - center_x) <= 145 and geo.top() <= pos.y() <= geo.top() + 8
-        in_island = self.isVisible() and self.geometry().contains(pos) and self._island_rect().adjusted(-10, -8, 10, 14).contains(local_pt)
+        in_top_bezel = abs(pos.x() - center_x) <= 160 and geo.top() <= pos.y() <= geo.top() + 12
+        in_island = (
+            self.isVisible()
+            and self.geometry().contains(pos)
+            and self._island_rect().adjusted(-12, -12, 12, 16).contains(local_pt)
+        )
+
+        # In MENU, include BOTH current & target expanded bounds + top bezel so hovering while animating NEVER slams shut!
+        menu_w = max(self._cur_w, self._tgt_w)
+        menu_h = max(self._cur_h, self._tgt_h)
+        menu_x = (self.CANVAS_W - menu_w) * 0.5
+        target_menu_box = QRectF(menu_x - 16.0, 0.0, menu_w + 32.0, self._tgt_y + menu_h + 22.0)
+        in_menu_zone = (
+            in_island
+            or in_top_bezel
+            or (self.isVisible() and self.geometry().contains(pos) and target_menu_box.contains(local_pt))
+        )
 
         if self._state == IslandState.HIDDEN:
             if in_top_bezel or in_island:
@@ -972,22 +1023,26 @@ class DynamicIslandWindow(QWidget):
                 self._edge_hover_since = None
         elif self._state == IslandState.IDLE:
             if in_island and self.config.island_hover_expand and self._drag_origin_x is None:
+                self._revert_timer.stop()
                 if self._hover_open_since is None:
                     self._hover_open_since = now
-                elif (now - self._hover_open_since) >= 0.14:
+                elif (now - self._hover_open_since) >= 0.12:
                     self._hover_open_since = None
                     self._open_expanded_menu()
             else:
                 self._hover_open_since = None
-                if self.config.island_auto_hide and not self._revert_timer.isActive():
+                if self._has_live_activity():
+                    if self._revert_timer.isActive():
+                        self._revert_timer.stop()
+                elif self.config.island_auto_hide and not self._revert_timer.isActive():
                     self._revert_timer.start(max(1800, int(self.config.island_auto_hide_sec) * 1000))
         elif self._state == IslandState.MENU:
-            if in_island or self._drag_origin_x is not None or self._scrubbing_seek or self._scrubbing_vol:
+            if in_menu_zone or self._drag_origin_x is not None or self._scrubbing_seek or self._scrubbing_vol:
                 self._hover_leave_since = None
             else:
                 if self._hover_leave_since is None:
                     self._hover_leave_since = now
-                elif (now - self._hover_leave_since) >= 0.16:
+                elif (now - self._hover_leave_since) >= 0.36:
                     self._hover_leave_since = None
                     self._collapse_to_rest()
 
@@ -997,7 +1052,7 @@ class DynamicIslandWindow(QWidget):
         self._hovered_id = ""
         if self._fullscreen_suppressed or not self.config.use_dynamic_island:
             self._set_state(IslandState.HIDDEN)
-        elif not self.config.island_auto_hide:
+        elif not self.config.island_auto_hide or self._has_live_activity():
             self._set_state(IslandState.IDLE)
         else:
             self._set_state(IslandState.HIDDEN)
@@ -1436,7 +1491,7 @@ class DynamicIslandWindow(QWidget):
             if self._did_drag_move:
                 self.config.island_pos_x = int(self._x_offset)
                 self.position_saved.emit(int(self._x_offset))
-                self._refresh_localized_backdrop(force=True)
+                self._refresh_localized_backdrop(force=True, allow_hide=True)
             elif self._state == IslandState.IDLE:
                 self._open_expanded_menu()
             event.accept()
@@ -1589,14 +1644,17 @@ class DynamicIslandWindow(QWidget):
         ir = self._island_rect()
         rad = min(self._cur_r, ir.height() * 0.5, ir.width() * 0.5)
 
-        # Edge-lip mode: ultra-clean minimal luminous bar at top-center
+        # Edge-lip mode: crisp smoked-crystal bar clearly visible on BOTH light Chrome & dark wallpapers!
         if (
             self._state == IslandState.HIDDEN
             and self.config.island_edge_lip_autohide
             and self._cur_h <= 10.0
         ):
-            p.setPen(QPen(QColor(255, 255, 255, 135), 1.0))
-            p.setBrush(QColor(255, 255, 255, 55))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 58))
+            p.drawRoundedRect(ir.adjusted(-2.0, 0.5, 2.0, 2.5), rad + 1.0, rad + 1.0)
+            p.setPen(QPen(QColor(255, 255, 255, 165), 1.0))
+            p.setBrush(QColor(18, 22, 36, 208))
             p.drawRoundedRect(ir, rad, rad)
             p.end()
             return

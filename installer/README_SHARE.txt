@@ -1,5 +1,5 @@
 ====================================================================
-  FACELOCK AI v1.6.0 - CRYSTAL LIQUID GLASS DYNAMIC ISLAND (165 FPS) & FACE ID
+  FACELOCK AI v1.6.1 - CRYSTAL LIQUID GLASS DYNAMIC ISLAND (165 FPS) & FACE ID
   Tac gia: mamungthoi-ctrl (https://github.com/mamungthoi-ctrl/FaceLock-AI)
 ====================================================================
 

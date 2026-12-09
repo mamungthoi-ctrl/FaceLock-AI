@@ -27,7 +27,8 @@ class FaceLockConfig:
     # --- Apple Face ID On-Demand Camera Lifecycle ---
     scan_timeout_sec: int = 10
     preview_off_by_default: bool = True
-    # --- Apple Dynamic Island Studio (v1.6.0 — 165 FPS Crystal Liquid Glass) ---
+    # --- Apple Dynamic Island Studio (v1.6.1 — 165 FPS Crystal Liquid Glass) ---
+    island_config_version: int = 2
     use_dynamic_island: bool = True
     island_auto_hide: bool = False
     island_auto_hide_sec: int = 4
@@ -161,6 +162,14 @@ class FaceLockConfig:
     def from_dict(cls, data: dict[str, Any]) -> "FaceLockConfig":
         valid = set(cls.__dataclass_fields__.keys())
         filtered = {k: v for k, v in data.items() if k in valid}
+        # One-time UX migration from v1.5.x / v1.6.0 so upgraders get the always-floating DynamicRust Island
+        raw_ver = int(data.get("island_config_version", 1) or 1)
+        if raw_ver < 2:
+            filtered["island_config_version"] = 2
+            filtered["island_auto_hide"] = False
+            filtered["show_island_when_idle"] = True
+            filtered["island_edge_lip_autohide"] = False
+            filtered["island_ghost_mode"] = False
         return cls(**filtered)
 
 

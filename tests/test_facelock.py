@@ -1462,3 +1462,77 @@ def test_v160_dynamic_island_all_pages_and_hmac_seal(tmp_path: Path) -> None:
             assert not pm.isNull()
     finally:
         island.close()
+
+
+def test_v161_island_stays_visible_while_playing_and_migrates_legacy_config(tmp_path: Path) -> None:
+    import json
+    import os
+    from PySide6.QtWidgets import QApplication
+    from face_lock.island_services import MediaSnapshot
+    from face_lock.ui.dynamic_island import DynamicIslandWindow, IslandState
+
+    # 1) Legacy v1.5.x/v1.6.0 config (no island_config_version) auto-migrates cleanly & keeps HMAC seal valid
+    cfg = FaceLockConfig()
+    cfg.set_pin("24680")
+    rng = np.random.default_rng(161)
+    cfg.set_owner_embeddings([normalize_embedding(rng.standard_normal(128)).tolist() for _ in range(3)], "Owner")
+    p = tmp_path / "legacy_config.json"
+    vdir = tmp_path / "vault"
+    key = b"M" * 32
+    save_config(cfg, p, seal_key=key, vault_dir=vdir)
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    raw.pop("island_config_version", None)
+    raw["island_auto_hide"] = True
+    raw["show_island_when_idle"] = False
+    raw["island_edge_lip_autohide"] = True
+    raw["island_ghost_mode"] = True
+    p.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+    migrated = load_config(p)
+    assert migrated.island_config_version == 2
+    assert migrated.island_auto_hide is False
+    assert migrated.show_island_when_idle is True
+    assert migrated.island_edge_lip_autohide is False
+    assert migrated.island_ghost_mode is False
+    assert verify_config_integrity(migrated, key=key, vault_dir=vdir) == (True, "valid")
+
+    # 2) Even if user turns island_auto_hide ON, active music playback ALWAYS keeps compact pill visible!
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    cfg2 = FaceLockConfig()
+    cfg2.island_auto_hide = True
+    island = DynamicIslandWindow(cfg2)
+    try:
+        assert island.TOP_MARGIN == 0
+        island._set_state(IslandState.HIDDEN)
+        assert island.state == IslandState.HIDDEN
+
+        # Music starts playing -> wakes immediately into IDLE compact pill!
+        playing = MediaSnapshot(
+            has_media=True,
+            is_playing=True,
+            source_app="CHROME",
+            title="Live Song",
+            artist="Artist",
+            track_key="CHROME|Live Song|Artist",
+            duration_sec=200.0,
+            position_sec=15.0,
+            position_anchor_ts=time.monotonic(),
+        )
+        island._on_media_updated(playing)
+        assert island.state == IslandState.IDLE
+
+        # Collapsing from MENU while music is playing MUST stay in IDLE (never disappear!)
+        island._set_state(IslandState.MENU)
+        island._collapse_to_rest()
+        assert island.state == IslandState.IDLE
+
+        # Pausing music when island_auto_hide=True allows normal collapse to HIDDEN
+        paused = MediaSnapshot(has_media=True, is_playing=False, source_app="CHROME", title="Live Song")
+        island._on_media_updated(paused)
+        island._collapse_to_rest()
+        assert island.state == IslandState.HIDDEN
+    finally:
+        island.close()
