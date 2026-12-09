@@ -27,11 +27,28 @@ class FaceLockConfig:
     # --- Apple Face ID On-Demand Camera Lifecycle ---
     scan_timeout_sec: int = 10
     preview_off_by_default: bool = True
-    # Apple Dynamic Island mode (stealth Apple Face ID squircle, auto-vanishes, 165 FPS!)
+    # --- Apple Dynamic Island Studio (v1.6.0 — 165 FPS Crystal Liquid Glass) ---
     use_dynamic_island: bool = True
-    island_auto_hide: bool = True
-    island_auto_hide_sec: int = 3
-    show_island_when_idle: bool = False
+    island_auto_hide: bool = False
+    island_auto_hide_sec: int = 4
+    show_island_when_idle: bool = True
+    island_edge_lip_autohide: bool = False        # Tuck into whisper-thin top edge lip when hidden
+    island_hover_expand: bool = True              # Hover pill to liquid-morph expand
+    island_glass_preset: str = "liquid"           # "liquid" | "crystal" | "frosted" | "smoked"
+    island_glass_opacity: int = 72                # Glass tint opacity [35..95]
+    island_ambient_glow: bool = True              # Adaptive dominant album-art / status color glow
+    island_media_enabled: bool = True             # Universal WinRT SMTC Media (Spotify/YouTube/Chrome)
+    island_lyrics_enabled: bool = True            # Live Synced Lyrics (LRCLIB + disk cache)
+    island_lyrics_offset_ms: int = 0              # Lyric timing offset [-5000..+5000 ms]
+    island_web_filter_shorts: bool = True         # Ignore short <60s social clips / Reels / Shorts
+    island_scroll_volume: bool = True             # Scroll mouse wheel over Island -> Master Volume HUD
+    island_show_clock: bool = True                # Crisp clock inside compact pill
+    island_show_battery: bool = True              # Pixel-snapped laptop battery indicator
+    island_show_privacy_dots: bool = True         # iOS green (Cam) / orange (Mic) privacy dots
+    island_fullscreen_autohide: bool = True       # Auto-hide in <1ms during fullscreen games/videos
+    island_ghost_mode: bool = False               # WDA_EXCLUDEFROMCAPTURE (hide from OBS/screenshots)
+    island_magnetic_snap: bool = True             # Magnetic auto-snap drag (hold Shift to bypass)
+    island_pos_x: int = 0                         # Saved horizontal offset from top-center
     # Stealth scan: hide ugly webcam selfie inside Island (show pure Apple Face ID glyph!)
     stealth_scan_island: bool = True
     # Pure floating Liquid Glass Island (NEVER darkens or covers the desktop!)

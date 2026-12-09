@@ -1,5 +1,5 @@
 ====================================================================
-  FACELOCK AI v1.5.1 - FACE ID, PRIVACY DISPLAY & CHONG NGU GAT (165 FPS)
+  FACELOCK AI v1.6.0 - CRYSTAL LIQUID GLASS DYNAMIC ISLAND (165 FPS) & FACE ID
   Tac gia: mamungthoi-ctrl (https://github.com/mamungthoi-ctrl/FaceLock-AI)
 ====================================================================
 
@@ -25,15 +25,20 @@ thuong va chi tu bat dung luc mo khoa (~1 giay).
    - Nhan Win + L -> chon "Sign-in options" -> chon "FaceLock AI".
    - O nhap mat khau goc cua Windows LUON duoc giu nguyen lam du phong.
 
-4. PHIM TAT, LAM MO CHUAN APPLE & CU CHI VUOT SLIDE:
+4. DYNAMIC ISLAND 165 FPS CRYSTAL LIQUID GLASS, PHIM TAT & TIEN ICH:
    - Win + L          : Khoa Windows va mo khoa bang khuon mat (chong video gia 3 lop).
-   - Ctrl + Alt + L   : Mo Dynamic Island quet an Face ID (Liquid Glass 165 FPS).
+   - Ctrl + Alt + L   : Mo Dynamic Island quet an Face ID (Crystal Liquid Glass 165 FPS).
    - Ctrl + Alt + P   : Bat/Tat CHONG NHIN TROM & PRIVACY DISPLAY (kinh mo GPU Live
                         Acrylic chuan Apple / Galaxy S26 OLED, mo tang dan theo goc nhin,
                         vung che keo-tha Chu nhat/Vuong/Tron; nhan Esc de hien ro ngay).
    - Ctrl + Alt + G   : Bat/Tat CU CHI TAY & VUOT CHUYEN SLIDE TRAI/PHAI (PowerPoint/PDF),
                         Phan tich mat, Chong buon ngu/ngu gat, Moi vai & Nhac giai lao.
-   - Cham chuot vao mep tren giua man hinh de goi lai Dynamic Island.
+   - Dynamic Island Studio (4 kieu kinh Liquid / Crystal / Frosted / Smoked):
+     * Trinh phat nhac WinRT SMTC (Spotify, YouTube, Chrome, Edge, VLC) + thanh tua nhac.
+     * Loi bai hat dong bo truc tiep (Live Synced Lyrics LRCLIB) + chinh lech ms.
+     * Cuon chuot truc tiep tren Island de chinh am luong (Volume Flyout 0ms).
+     * Hen gio Pomodoro (5/15/25/45p), Ke keo-tha File tam, Theo doi CPU/RAM/Pin
+       + Cham bao mat Camera (xanh) / Mic (cam), Ghost Mode (an khoi OBS) & Hut nam cham!
 
 5. GO CAI DAT SACH SE:
    - Vao Windows Settings -> Apps -> Installed apps -> FaceLock AI -> Uninstall.

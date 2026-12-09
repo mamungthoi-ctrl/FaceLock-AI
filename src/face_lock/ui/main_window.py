@@ -59,7 +59,7 @@ from ..system_events import WindowsEventHook
 from ..wellness import WellnessSnapshot
 from ..worker import BiometricPacket, FaceLockWorker, WorkerMode
 from .apple_tokens import AppleColors, AppleToggleRow
-from .dynamic_island import DynamicIslandWindow
+from .dynamic_island import DynamicIslandWindow, IslandState
 from .enroll_dialog import EnrollDialog
 from .lock_screen import LockScreenWindow
 from .privacy_blur import ApplePrivacyBlurController
@@ -385,6 +385,7 @@ class MainWindow(QMainWindow):
         self._island.privacy_guard_toggle_requested.connect(self._on_toggle_privacy_guard)
         self._island.gestures_toggle_requested.connect(self._on_toggle_hand_gestures)
         self._island.open_settings_requested.connect(self._restore_window)
+        self._island.position_saved.connect(self._on_island_pos_saved)
 
         # Apple Vision / Galaxy S26 Live GPU Privacy Display (toggleable ON/OFF!)
         self._privacy_blur = ApplePrivacyBlurController(parent=self)
@@ -628,7 +629,7 @@ class MainWindow(QMainWindow):
         col.setSpacing(1)
         t = QLabel(f"FaceLock AI v{__version__}  •  by {__author__}")
         t.setObjectName("TitleLabel")
-        s = QLabel("Camera TẮT hoàn toàn lúc thường • Khóa: Ctrl+Alt+L • Chống nhìn: Ctrl+Alt+P • Cử chỉ tay: Ctrl+Alt+G")
+        s = QLabel("Camera TẮT khi nghỉ • Khóa: Ctrl+Alt+L • Chống nhìn: Ctrl+Alt+P • Cử chỉ: Ctrl+Alt+G")
         s.setObjectName("MutedLabel")
         col.addWidget(t)
         col.addWidget(s)
@@ -688,48 +689,180 @@ class MainWindow(QMainWindow):
     def _build_system_tab(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         inner = QWidget()
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(12, 12, 12, 16)
+        lay.setContentsMargins(10, 10, 10, 16)
         lay.setSpacing(12)
 
-        # Group 0: Dynamic Island Display Mode
-        g_di = QGroupBox("Dynamic Island • Apple Liquid Glass (165 FPS)")
+        # Group 0: Dynamic Island Studio • Crystal Liquid Glass (165 FPS)
+        g_di = QGroupBox("🏝 Dynamic Island Studio • Crystal Liquid Glass (165 FPS)")
         v_di = QVBoxLayout(g_di)
         v_di.setSpacing(8)
 
-        self.chk_dynamic_island = QCheckBox(
-            "Dùng Dynamic Island nổi chuẩn Apple Liquid Glass 165 FPS (KHÔNG làm tối màn hình)"
+        self.chk_dynamic_island = AppleToggleRow(
+            "Dùng Dynamic Island nổi 165 FPS Crystal Liquid Glass",
+            "Kính lỏng trong suốt nổi mép trên: Nhạc, Lời đồng bộ, Volume, Hẹn giờ, Kệ File & Face ID",
+            checked=self.config.use_dynamic_island,
+            on_toggled=self._on_dynamic_island_toggled,
         )
-        self.chk_dynamic_island.setChecked(self.config.use_dynamic_island)
-        self.chk_dynamic_island.toggled.connect(self._on_dynamic_island_toggled)
         v_di.addWidget(self.chk_dynamic_island)
 
-        auto_row = QHBoxLayout()
-        self.chk_island_auto = QCheckBox("Tự động biến mất sau:")
-        self.chk_island_auto.setChecked(self.config.island_auto_hide)
-        self.chk_island_auto.toggled.connect(self._on_island_autohide_toggled)
+        f_di = QFormLayout()
+        f_di.setSpacing(8)
+
+        self.island_preset_combo = QComboBox()
+        self.island_preset_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.island_preset_combo.setMinimumContentsLength(14)
+        self.island_preset_combo.addItem("Liquid Glass (Trong sáng chuẩn DynamicRust)", "liquid")
+        self.island_preset_combo.addItem("Crystal (Pha lê siêu trong suốt)", "crystal")
+        self.island_preset_combo.addItem("Frosted (Kính mờ mịn Apple)", "frosted")
+        self.island_preset_combo.addItem("Smoked (Kính tối Obsidian)", "smoked")
+        p_idx = self.island_preset_combo.findData(self.config.island_glass_preset)
+        if p_idx >= 0:
+            self.island_preset_combo.setCurrentIndex(p_idx)
+        self.island_preset_combo.currentIndexChanged.connect(self._on_island_preset_changed)
+        f_di.addRow("Chất liệu kính:", self.island_preset_combo)
+
+        op_row = QHBoxLayout()
+        self.sl_island_opacity = QSlider(Qt.Orientation.Horizontal)
+        self.sl_island_opacity.setRange(35, 95)
+        self.sl_island_opacity.setValue(int(self.config.island_glass_opacity))
+        self.lbl_island_opacity = QLabel(f"{int(self.config.island_glass_opacity)}%")
+        self.lbl_island_opacity.setStyleSheet("color: #64D2FF; font-weight: 700; min-width: 40px;")
+        self.sl_island_opacity.valueChanged.connect(self._on_island_opacity_changed)
+        op_row.addWidget(self.sl_island_opacity, 1)
+        op_row.addWidget(self.lbl_island_opacity)
+        f_di.addRow("Độ đục kính:", op_row)
+
+        self.spin_lyrics_offset = QSpinBox()
+        self.spin_lyrics_offset.setRange(-5000, 5000)
+        self.spin_lyrics_offset.setSingleStep(100)
+        self.spin_lyrics_offset.setSuffix(" ms")
+        self.spin_lyrics_offset.setValue(int(self.config.island_lyrics_offset_ms))
+        self.spin_lyrics_offset.valueChanged.connect(self._on_island_lyrics_offset_changed)
+        f_di.addRow("Chỉnh lệch lời hát:", self.spin_lyrics_offset)
 
         self.spin_island_sec = QSpinBox()
         self.spin_island_sec.setRange(2, 15)
         self.spin_island_sec.setSuffix(" giây")
         self.spin_island_sec.setValue(self.config.island_auto_hide_sec)
         self.spin_island_sec.valueChanged.connect(self._on_island_sec_changed)
+        f_di.addRow("Tự thu/ẩn sau:", self.spin_island_sec)
+        v_di.addLayout(f_di)
 
-        lbl_peek = QLabel("(chạm chuột mép trên giữa để gọi lại)")
-        lbl_peek.setObjectName("MutedLabel")
-        auto_row.addWidget(self.chk_island_auto)
-        auto_row.addWidget(self.spin_island_sec)
-        auto_row.addWidget(lbl_peek)
-        auto_row.addStretch(1)
-        v_di.addLayout(auto_row)
-
-        self.chk_escalate_win = QCheckBox(
-            "Bảo mật cao: tự đẩy sang khóa gốc Windows (Win+L) nếu sai PIN 3 lần hoặc có kẻ lạ"
+        self.sw_island_glow = AppleToggleRow(
+            "Hào quang màu theo bìa nhạc & trạng thái",
+            "Kính lỏng tự chiết xuất màu chủ đạo từ bìa bài hát (Spotify / YouTube / Chrome)",
+            checked=self.config.island_ambient_glow,
+            on_toggled=lambda v: self._on_island_visual_toggle("island_ambient_glow", v),
+            accent=AppleColors.SYSTEM_INDIGO,
         )
-        self.chk_escalate_win.setChecked(self.config.escalate_to_windows_lock)
-        self.chk_escalate_win.toggled.connect(lambda v: self._set_cfg("escalate_to_windows_lock", v))
-        v_di.addWidget(self.chk_escalate_win)
+        self.sw_island_media = AppleToggleRow(
+            "Trình phát nhạc hệ thống (WinRT SMTC)",
+            "Hiện bìa nhạc, thanh tua kéo trực tiếp, EQ sóng âm và điều khiển bài hát",
+            checked=self.config.island_media_enabled,
+            on_toggled=lambda v: self._on_island_visual_toggle("island_media_enabled", v),
+            accent=AppleColors.SYSTEM_BLUE,
+        )
+        self.sw_island_lyrics = AppleToggleRow(
+            "Lời bài hát đồng bộ trực tiếp (Live Synced Lyrics)",
+            "Tự tải lời LRCLIB + lưu cache máy, chạy mượt ở cả thanh gọn lẫn sân khấu 3 dòng",
+            checked=self.config.island_lyrics_enabled,
+            on_toggled=lambda v: self._on_island_visual_toggle("island_lyrics_enabled", v),
+            accent=AppleColors.SYSTEM_TEAL,
+        )
+        self.sw_island_web_filter = AppleToggleRow(
+            "Lọc clip ngắn Web (TikTok / Shorts / Reels)",
+            "Bỏ qua video ngắn < 55 giây trên trình duyệt để không làm rối Island",
+            checked=self.config.island_web_filter_shorts,
+            on_toggled=lambda v: self._set_cfg("island_web_filter_shorts", v),
+        )
+        self.sw_island_scroll_vol = AppleToggleRow(
+            "Cuộn chuột trên Island chỉnh âm lượng (Volume Flyout)",
+            "Lăn con lăn chuột trực tiếp lên viên thuốc hoặc bấm phím loa Windows",
+            checked=self.config.island_scroll_volume,
+            on_toggled=lambda v: self._set_cfg("island_scroll_volume", v),
+        )
+        self.sw_island_hover_exp = AppleToggleRow(
+            "Di chuột lên viên thuốc để bung mở rộng",
+            "Tự mở bảng Media / FaceLock / Hẹn giờ / Kệ File / Hệ thống khi rê chuột vào",
+            checked=self.config.island_hover_expand,
+            on_toggled=lambda v: self._set_cfg("island_hover_expand", v),
+        )
+        self.sw_island_dots = AppleToggleRow(
+            "Chấm bảo mật Camera (xanh) / Mic (cam) & Pin",
+            "Hiển thị chấm trạng thái chuẩn iOS và % Pin ngay trên thanh gọn",
+            checked=self.config.island_show_privacy_dots,
+            on_toggled=self._on_island_dots_toggled,
+        )
+        self.chk_island_auto = AppleToggleRow(
+            "Tự động ẩn hoàn toàn khi rảnh",
+            "Tắt để Island luôn nổi gọn mép trên như DynamicRust; bật để tự ẩn sau vài giây",
+            checked=self.config.island_auto_hide,
+            on_toggled=self._on_island_autohide_toggled,
+        )
+        self.sw_island_edge_lip = AppleToggleRow(
+            "Thu gọn thành thanh mép trên mảnh khi ẩn",
+            "Chừa lại dải kính 6px siêu mảnh ở mép trên để chạm gọi ra ngay",
+            checked=self.config.island_edge_lip_autohide,
+            on_toggled=lambda v: self._on_island_visual_toggle("island_edge_lip_autohide", v),
+        )
+        self.sw_island_fs_hide = AppleToggleRow(
+            "Tự ẩn khi chơi Game / xem video toàn màn hình",
+            "Phát hiện ứng dụng Fullscreen để không che khuất tầm nhìn",
+            checked=self.config.island_fullscreen_autohide,
+            on_toggled=lambda v: self._on_island_visual_toggle("island_fullscreen_autohide", v),
+        )
+        self.sw_island_ghost = AppleToggleRow(
+            "Ghost Mode (Ẩn khỏi OBS & chụp màn hình)",
+            "Dùng WDA_EXCLUDEFROMCAPTURE: chỉ mắt bạn thấy Island, quay video/share sẽ trong suốt",
+            checked=self.config.island_ghost_mode,
+            on_toggled=lambda v: self._on_island_visual_toggle("island_ghost_mode", v),
+            accent=AppleColors.SYSTEM_ORANGE,
+        )
+        self.sw_island_snap = AppleToggleRow(
+            "Hút nam châm khi kéo di chuyển (giữ Shift để tự do)",
+            "Kéo ngang thanh Island để di chuyển, tự hút về giữa hoặc 2 bên mép",
+            checked=self.config.island_magnetic_snap,
+            on_toggled=lambda v: self._set_cfg("island_magnetic_snap", v),
+        )
+        self.chk_escalate_win = AppleToggleRow(
+            "Bảo mật cao: đẩy sang khóa Windows (Win+L)",
+            "Tự động khóa gốc Windows nếu nhập sai PIN 3 lần hoặc có kẻ lạ",
+            checked=self.config.escalate_to_windows_lock,
+            on_toggled=lambda v: self._set_cfg("escalate_to_windows_lock", v),
+            accent=AppleColors.SYSTEM_RED,
+        )
+
+        for row_w in (
+            self.sw_island_glow,
+            self.sw_island_media,
+            self.sw_island_lyrics,
+            self.sw_island_web_filter,
+            self.sw_island_scroll_vol,
+            self.sw_island_hover_exp,
+            self.sw_island_dots,
+            self.chk_island_auto,
+            self.sw_island_edge_lip,
+            self.sw_island_fs_hide,
+            self.sw_island_ghost,
+            self.sw_island_snap,
+            self.chk_escalate_win,
+        ):
+            v_di.addWidget(row_w)
+
+        di_btns = QHBoxLayout()
+        di_btns.setSpacing(8)
+        btn_di_preview = QPushButton("✨ Mở rộng Island ngay")
+        btn_di_preview.clicked.connect(self._on_island_preview_clicked)
+        btn_di_center = QPushButton("⌖ Đặt về giữa màn hình")
+        btn_di_center.clicked.connect(self._on_island_reset_pos)
+        di_btns.addWidget(btn_di_preview, 1)
+        di_btns.addWidget(btn_di_center, 1)
+        v_di.addLayout(di_btns)
         lay.addWidget(g_di)
 
         # Group 1: Windows Boot / Wake / Display Triggers (Apple Face ID triggers!)
@@ -737,49 +870,76 @@ class MainWindow(QMainWindow):
         v_trig = QVBoxLayout(g_trig)
         v_trig.setSpacing(8)
 
-        self.chk_startup = QCheckBox("Tự khởi động ngầm cùng Windows khi bật máy (không hiện cửa sổ CMD)")
-        self.chk_startup.setChecked(is_startup_enabled())
-        self.chk_startup.toggled.connect(self._on_startup_toggled)
-        v_trig.addWidget(self.chk_startup)
-
-        self.chk_lock_boot = QCheckBox("Quét bổ sung ngay khi vừa vào desktop (nên TẮT nếu đã dùng Win+L FaceID)")
-        self.chk_lock_boot.setChecked(self.config.lock_on_boot)
-        self.chk_lock_boot.toggled.connect(lambda v: self._set_cfg("lock_on_boot", v))
-        v_trig.addWidget(self.chk_lock_boot)
-
-        self.chk_lock_wake = QCheckBox("Quét bổ sung khi thức dậy từ Sleep (nên TẮT để tránh quét 2 lần sau Win+L)")
-        self.chk_lock_wake.setChecked(self.config.lock_on_wake)
-        self.chk_lock_wake.toggled.connect(lambda v: self._set_cfg("lock_on_wake", v))
-        v_trig.addWidget(self.chk_lock_wake)
-
-        self.chk_lock_disp = QCheckBox("Quét bổ sung khi màn hình bật sáng lại (nên TẮT để tránh quét lặp)")
-        self.chk_lock_disp.setChecked(self.config.lock_on_display_wake)
-        self.chk_lock_disp.toggled.connect(lambda v: self._set_cfg("lock_on_display_wake", v))
-        v_trig.addWidget(self.chk_lock_disp)
-
-        self.chk_lock_sess = QCheckBox("Quét bổ sung ngay sau khi mở khóa Win+L (nên TẮT — mặc định chỉ báo ✓ rồi ẩn)")
-        self.chk_lock_sess.setChecked(self.config.lock_on_session_unlock)
-        self.chk_lock_sess.toggled.connect(lambda v: self._set_cfg("lock_on_session_unlock", v))
-        v_trig.addWidget(self.chk_lock_sess)
-
+        self.chk_startup = AppleToggleRow(
+            "Tự khởi động ngầm cùng Windows",
+            "Chạy nền gọn nhẹ ngay khi mở máy, không hiện cửa sổ CMD",
+            checked=is_startup_enabled(),
+            on_toggled=self._on_startup_toggled,
+        )
+        self.chk_lock_boot = AppleToggleRow(
+            "Quét bổ sung khi vừa vào desktop",
+            "Nên TẮT nếu bạn đã dùng mở khóa màn hình gốc Win+L",
+            checked=self.config.lock_on_boot,
+            on_toggled=lambda v: self._set_cfg("lock_on_boot", v),
+        )
+        self.chk_lock_wake = AppleToggleRow(
+            "Quét bổ sung khi thức dậy từ Sleep",
+            "Nên TẮT để tránh quét 2 lần sau khi mở khóa Win+L",
+            checked=self.config.lock_on_wake,
+            on_toggled=lambda v: self._set_cfg("lock_on_wake", v),
+        )
+        self.chk_lock_disp = AppleToggleRow(
+            "Quét bổ sung khi màn hình bật sáng lại",
+            "Nên TẮT để tránh quét lặp không cần thiết",
+            checked=self.config.lock_on_display_wake,
+            on_toggled=lambda v: self._set_cfg("lock_on_display_wake", v),
+        )
+        self.chk_lock_sess = AppleToggleRow(
+            "Quét bổ sung ngay sau khi mở khóa Win+L",
+            "Nên TẮT — mặc định chỉ báo nhẹ FaceID ✓ rồi ẩn",
+            checked=self.config.lock_on_session_unlock,
+            on_toggled=lambda v: self._set_cfg("lock_on_session_unlock", v),
+        )
+        for trig_w in (
+            self.chk_startup,
+            self.chk_lock_boot,
+            self.chk_lock_wake,
+            self.chk_lock_disp,
+            self.chk_lock_sess,
+        ):
+            v_trig.addWidget(trig_w)
         lay.addWidget(g_trig)
 
         # Group 2: On-Demand Camera Auto-Off & Idle Attention-Aware Lock
-        g_cam = QGroupBox("📷 Điều phối Camera thông minh (Giống Apple Face ID)")
-        f_cam = QFormLayout(g_cam)
-        f_cam.setSpacing(9)
+        g_cam = QGroupBox("📷 Điều phối Camera thông minh (Apple Face ID)")
+        v_cam = QVBoxLayout(g_cam)
+        v_cam.setSpacing(8)
+
+        self.chk_idle_lock = AppleToggleRow(
+            "Tự khóa khi rảnh chuột & phím",
+            "Theo dõi 0% camera — chỉ kích hoạt khi hết thời gian chờ",
+            checked=self.config.idle_lock_enabled,
+            on_toggled=lambda v: self._set_cfg("idle_lock_enabled", v),
+        )
+        self.chk_attention = AppleToggleRow(
+            "Apple Attention-Aware (chống khóa nhầm)",
+            "Liếc camera 1.8s trước khi khóa — đang xem phim sẽ KHÔNG khóa",
+            checked=self.config.attention_check_enabled,
+            on_toggled=lambda v: self._set_cfg("attention_check_enabled", v),
+            accent=AppleColors.SYSTEM_BLUE,
+        )
+        v_cam.addWidget(self.chk_idle_lock)
+        v_cam.addWidget(self.chk_attention)
+
+        f_cam = QFormLayout()
+        f_cam.setSpacing(8)
 
         self.spin_scan_timeout = QSpinBox()
         self.spin_scan_timeout.setRange(5, 30)
         self.spin_scan_timeout.setSuffix(" giây")
         self.spin_scan_timeout.setValue(self.config.scan_timeout_sec)
         self.spin_scan_timeout.valueChanged.connect(lambda v: self._set_cfg("scan_timeout_sec", v))
-        f_cam.addRow("Tự tắt Cam trên màn khóa sau:", self.spin_scan_timeout)
-
-        self.chk_idle_lock = QCheckBox("Tự khóa khi rảnh chuột & phím (theo dõi 0% camera)")
-        self.chk_idle_lock.setChecked(self.config.idle_lock_enabled)
-        self.chk_idle_lock.toggled.connect(lambda v: self._set_cfg("idle_lock_enabled", v))
-        f_cam.addRow(self.chk_idle_lock)
+        f_cam.addRow("Tự tắt Cam khóa sau:", self.spin_scan_timeout)
 
         self.spin_idle_sec = QSpinBox()
         self.spin_idle_sec.setRange(15, 1800)
@@ -789,15 +949,12 @@ class MainWindow(QMainWindow):
         self.spin_idle_sec.valueChanged.connect(lambda v: self._set_cfg("idle_timeout_sec", v))
         f_cam.addRow("Khóa sau khi rảnh:", self.spin_idle_sec)
 
-        self.chk_attention = QCheckBox(
-            "Apple Attention-Aware: Liếc camera 1.8s trước khi khóa (đang xem phim sẽ KHÔNG khóa!)"
-        )
-        self.chk_attention.setChecked(self.config.attention_check_enabled)
-        self.chk_attention.toggled.connect(lambda v: self._set_cfg("attention_check_enabled", v))
-        f_cam.addRow(self.chk_attention)
-
         self.idle_action_combo = QComboBox()
-        self.idle_action_combo.addItem("Khóa bằng FaceLock AI (màn hình ngủ — chạm để quét FaceID)", "facelock")
+        self.idle_action_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.idle_action_combo.setMinimumContentsLength(14)
+        self.idle_action_combo.addItem("Khóa bằng FaceLock AI (màn hình ngủ)", "facelock")
         self.idle_action_combo.addItem("Khóa màn hình Windows chuẩn (Win+L)", "windows_lock")
         idx = self.idle_action_combo.findData(self.config.idle_lock_action)
         if idx >= 0:
@@ -806,6 +963,10 @@ class MainWindow(QMainWindow):
         f_cam.addRow("Hành động khi rảnh:", self.idle_action_combo)
 
         self.cam_combo = QComboBox()
+        self.cam_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cam_combo.setMinimumContentsLength(10)
         for i in range(4):
             self.cam_combo.addItem(f"Camera #{i}", i)
         cidx = self.cam_combo.findData(self.config.camera_index)
@@ -813,17 +974,18 @@ class MainWindow(QMainWindow):
             self.cam_combo.setCurrentIndex(cidx)
         self.cam_combo.currentIndexChanged.connect(self._on_camera_changed)
         f_cam.addRow("Thiết bị camera:", self.cam_combo)
+        v_cam.addLayout(f_cam)
 
         btn_hide_tray = QPushButton("🗕 Thu gọn chạy ngầm ở Khay hệ thống (Tắt hẳn Camera)")
         btn_hide_tray.clicked.connect(self._hide_to_tray)
-        f_cam.addRow(btn_hide_tray)
+        v_cam.addWidget(btn_hide_tray)
         lay.addWidget(g_cam)
 
         note = QLabel(
-            "<b>💡 Cơ chế Apple Face ID Quét Ẩn (165 FPS):</b><br>"
-            "• Khi bạn mở khóa ở màn hình gốc <b>Win + L</b> xong, FaceLock <b>KHÔNG quét lại lần 2</b> — chỉ hiện nhẹ hiệu ứng <b>FaceID ✓</b> trong ~1.4 giây rồi tự biến mất hoàn toàn (Camera TẮT 100%).<br>"
-            "• Khi khóa thủ công (<b>Ctrl+Alt+L</b>) hoặc tự khóa khi rời máy, Dynamic Island nở thành khối vuông đen bo góc chuẩn Apple Face ID quét ẩn hoàn toàn (không hiện ảnh webcam thô).<br>"
-            "• Khi làm việc bình thường, Dynamic Island tự ẩn gọn trên mép trên (chạm chuột mép trên giữa màn hình để gọi lại)."
+            "<b>💡 Crystal Liquid Glass Dynamic Island (165 FPS):</b><br>"
+            "• <b>Đa chức năng ngay mép trên:</b> Phát &amp; tua nhạc trực tiếp (Spotify/YouTube/Chrome), xem Lời bài hát đồng bộ (LRCLIB), cuộn chuột chỉnh Volume, Hẹn giờ tập trung Pomodoro, Kéo-thả Kệ File tạm, Theo dõi CPU/RAM/Pin và bảng tắt/bật nhanh FaceLock AI.<br>"
+            "• <b>Mở khóa Win+L thông minh:</b> Sau khi mở khóa Windows xong, FaceLock chỉ hiện nhẹ hiệu ứng <b>FaceID ✓</b> mà không quét lặp lại (Camera TẮT 100%).<br>"
+            "• <b>Kéo thả tự do:</b> Kéo ngang thanh Island để đặt vị trí (hút nam châm về giữa/mép, giữ <code>Shift</code> để bỏ hút; bấm đúp để về chính giữa)."
         )
         note.setWordWrap(True)
         note.setTextFormat(Qt.TextFormat.RichText)
@@ -1559,13 +1721,56 @@ class MainWindow(QMainWindow):
 
     def _on_island_sec_changed(self, val: int) -> None:
         self.config.island_auto_hide_sec = val
+        self._save_debounced()
+
+    def _on_island_preset_changed(self, _idx: int) -> None:
+        preset = str(self.island_preset_combo.currentData() or "liquid")
+        self.config.island_glass_preset = preset
         self._save()
+        self._island.apply_visual_settings(flash_preview=True)
+
+    def _on_island_opacity_changed(self, val: int) -> None:
+        self.config.island_glass_opacity = int(val)
+        self.lbl_island_opacity.setText(f"{int(val)}%")
+        self._island.apply_visual_settings(flash_preview=False)
+        self._save_debounced()
+
+    def _on_island_lyrics_offset_changed(self, val: int) -> None:
+        self.config.island_lyrics_offset_ms = int(val)
+        self._island.update()
+        self._save_debounced()
+
+    def _on_island_visual_toggle(self, attr: str, checked: bool) -> None:
+        setattr(self.config, attr, bool(checked))
+        self._save()
+        self._island.apply_visual_settings(flash_preview=False)
+        if attr == "island_edge_lip_autohide":
+            self._island.sync_idle_visibility(flash_briefly=False)
+
+    def _on_island_dots_toggled(self, checked: bool) -> None:
+        self.config.island_show_privacy_dots = bool(checked)
+        self.config.island_show_battery = bool(checked)
+        self._save()
+        self._island.apply_visual_settings(flash_preview=False)
+
+    def _on_island_pos_saved(self, x_off: int) -> None:
+        self.config.island_pos_x = int(x_off)
+        self._save_debounced()
+
+    def _on_island_preview_clicked(self) -> None:
+        if not self.config.use_dynamic_island:
+            self.chk_dynamic_island.setChecked(True)
+        self._island._open_expanded_menu()
+
+    def _on_island_reset_pos(self) -> None:
+        self._island.reset_position()
+        self._append_log("⌖ Đã đặt Dynamic Island về chính giữa mép trên màn hình.")
 
     def _toggle_island_visibility(self) -> None:
-        if self._island.isVisible() and not self._island.is_locked:
-            self._island._set_state(self._island.state.HIDDEN)
+        if self._island.isVisible() and self._island.state != IslandState.HIDDEN and not self._island.is_locked:
+            self._island._set_state(IslandState.HIDDEN)
         else:
-            self._island._set_state(self._island.state.MENU)
+            self._island._open_expanded_menu()
             if self.config.island_auto_hide:
                 self._island._revert_timer.start(max(2500, int(self.config.island_auto_hide_sec) * 1000))
 

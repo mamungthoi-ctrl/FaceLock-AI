@@ -34,7 +34,7 @@ Copy-Item -Force (Join-Path $RootDir "credential_provider\build\Release\FaceLock
 Copy-Item -Force (Join-Path $InstDir "scripts\setup_winlogon_service.ps1") (Join-Path $DistScripts "setup_winlogon_service.ps1")
 Copy-Item -Force (Join-Path $InstDir "scripts\remove_winlogon_service.ps1") (Join-Path $DistScripts "remove_winlogon_service.ps1")
 
-Write-Host "=== [4/4] Dong goi bo cai FaceLockAI_Setup_v1.5.1.exe (Inno Setup 6) ===" -ForegroundColor Cyan
+Write-Host "=== [4/4] Dong goi bo cai FaceLockAI_Setup_v1.6.0.exe (Inno Setup 6) ===" -ForegroundColor Cyan
 $Iscc = @(
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
     "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -48,4 +48,4 @@ if (-not $Iscc) {
 & $Iscc (Join-Path $InstDir "FaceLockAI.iss")
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
-Write-Host "HOAN TAT! File bo cai nam tai: $RootDir\release\FaceLockAI_Setup_v1.5.1.exe" -ForegroundColor Green
+Write-Host "HOAN TAT! File bo cai nam tai: $RootDir\release\FaceLockAI_Setup_v1.6.0.exe" -ForegroundColor Green

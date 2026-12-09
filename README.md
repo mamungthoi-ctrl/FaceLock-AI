@@ -1,7 +1,7 @@
 # FaceLock AI — Mở khóa Khuôn mặt chuẩn Apple Face ID cho Windows 10/11
 
 > **Tác giả:** [mamungthoi-ctrl](https://github.com/mamungthoi-ctrl)  
-> **Phiên bản:** `v1.5.0` • **100% Offline** • **Windows 10/11 x64**
+> **Phiên bản:** `v1.6.0` • **100% Offline** • **Windows 10/11 x64** • **165 FPS Crystal Liquid Glass**
 
 Ứng dụng mở khóa máy tính Windows bằng khuôn mặt dùng webcam thường, kết hợp **OpenCV YuNet + SFace 128-D**, **MediaPipe 3D Anti-Spoof Liveness**, **Windows Credential Provider V2 (C++20 COM DLL)** cho màn hình khóa gốc **`Win + L` & bật nguồn máy**, giao diện **Apple Liquid Glass Dynamic Island 165 FPS** và **Chống nhìn trộm phía sau (Privacy Guard)**.
 
@@ -9,9 +9,9 @@
 
 ## Tải bộ cài nhanh (không cần cài Python hay Visual Studio)
 
-👉 Tải trực tiếp **`FaceLockAI_Setup_v1.5.0.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
+👉 Tải trực tiếp **`FaceLockAI_Setup_v1.6.0.exe`** tại mục **[GitHub Releases](https://github.com/mamungthoi-ctrl/FaceLock-AI/releases/latest)**
 
-1. Chạy `FaceLockAI_Setup_v1.5.0.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
+1. Chạy `FaceLockAI_Setup_v1.6.0.exe` → **Next → Install → Finish** *(nếu Windows SmartScreen hiện cảnh báo do chưa ký số thương mại, chọn **More info → Run anyway**)*.
 2. Mở **FaceLock AI** → bấm **Đăng ký khuôn mặt** (5 góc) → **Đặt mã PIN dự phòng**.
 3. Vào tab **Màn hình khóa gốc (Win+L)** → bấm **Lưu mật khẩu Windows (DPAPI)** để dùng mở khóa ngay ở **`Win + L`** và khi bật nguồn máy.
 
@@ -42,8 +42,13 @@
   - Tự đẩy sang khóa gốc Windows (`Win + L`) nếu sai mã PIN 3 lần hoặc phát hiện kẻ lạ.
 - **Camera TẮT 100% khi làm việc bình thường**:
   - Đèn webcam tắt hoàn toàn, không tốn CPU/pin, không xung đột Zoom/OBS. Chỉ tự mở trong đúng nhịp quét mở khóa rồi tắt ngay lập tức.
-- **Apple Liquid Glass Dynamic Island (165 FPS)**:
-  - Khúc xạ nền cục bộ bên trong khối bo góc liên tục (*continuous squircle*), viền ánh sáng khúc xạ trắng bạc, bóng đổ 2 tầng siêu mịn, vật lý lò xo Apple Gen-3 chạy `PreciseTimer` **165 FPS** — **không làm tối màn hình**, tự ẩn gọn vào mép trên sau vài giây.
+- **Crystal Liquid Glass Dynamic Island (165 FPS — v1.6.0, lấy cảm hứng từ DynamicRust & iOS 26)**:
+  - **Đồ họa kính lỏng trong suốt thực thụ ở 165 Hz/FPS** (tự nhận tần số quét thật qua Win32 `EnumDisplaySettingsW`): 4 chất liệu tùy chọn (**Liquid Glass**, **Crystal**, **Frosted**, **Smoked**), thanh chỉnh độ đục, **hào quang tự chiết xuất màu chủ đạo từ bìa nhạc**, viền khúc xạ specular 1.25px sắc nét và thấu kính di chuột tương tác.
+  - **Trình phát nhạc toàn hệ thống (WinRT SMTC):** điều khiển trực tiếp Spotify, YouTube/Chrome, Edge, Apple Music, VLC với bìa album bo góc, sóng EQ 4 thanh, thanh tua nhạc kéo-thả trực tiếp, chuyển nhiều nguồn nhạc, lọc clip ngắn Web (TikTok/Shorts/Reels) và thanh âm lượng tích hợp.
+  - **Lời bài hát đồng bộ trực tiếp (Live Synced Lyrics):** tự lấy lời chuẩn timestamp từ LRCLIB + cache đĩa cục bộ, hiển thị mượt cả trên viên thuốc thu gọn lẫn sân khấu 3 dòng mở rộng (có tinh chỉnh độ lệch `ms`).
+  - **Volume Flyout cuộn chuột (CoreAudio COM 0ms):** lăn con lăn chuột ngay trên Island hoặc bấm phím loa Windows.
+  - **Bộ tiện ích đa trang trên Island:** **FaceLock AI Hub** (Quét Face ID, Chống nhìn, Cử chỉ tay, Ẩn, Cài đặt), **Focus Pomodoro Timer** (5 / 15 / 25 / 45 phút + đếm ngược), **Kệ kéo-thả File (Drag & Drop File Shelf)** kéo file vào giữ tạm và kéo thả ra mọi ứng dụng Windows, **Theo dõi hệ thống (CPU / RAM / Pin)** + **Chấm bảo mật chuẩn iOS** (Camera xanh / Mic cam).
+  - **Tính năng cao cấp:** tự ẩn khi chơi game / xem video toàn màn hình (**Fullscreen Auto-Hide**), **Ghost Mode** (`WDA_EXCLUDEFROMCAPTURE` ẩn khỏi OBS & ảnh chụp màn hình), thu gọn thành thanh mép trên 6px, di chuột bung mở rộng và kéo thả tự do có **hút nam châm** (giữ `Shift` để bỏ hút).
 - **Privacy Display thế hệ mới — Kính mờ GPU Live Acrylic & Galaxy S26 (`Ctrl + Alt + P`, v1.5.0)**:
   - **Kính mờ GPU trực tiếp chuẩn Apple (Windows DWM Live Acrylic 165 FPS):** Làm mờ trực tiếp màn hình sống (video/ứng dụng phía sau không bị đóng băng), thiết kế tối giản chỉ với biểu tượng vector **`lock.shield.fill`** mượt mà, kèm 3 kiểu hiển thị (*Apple Live Acrylic* / *Frosted Dim* / *Galaxy S26 OLED Blackout*).
   - **Làm mờ tăng dần theo góc nhìn rời màn hình (`PrivacyScreen`):** quay đầu khỏi vùng an toàn (`±10°–30°`) màn hình mờ/tối mượt bằng lò xo `0.18s`, nhìn lại rõ tức thì.
@@ -92,7 +97,7 @@ $env:PYTHONPATH = "src"
   ```powershell
   .\credential_provider\scripts\build_and_verify.ps1
   ```
-- Đóng gói bộ cài độc lập `release\FaceLockAI_Setup_v1.3.1.exe` (cần PyInstaller + Inno Setup 6):
+- Đóng gói bộ cài độc lập `release\FaceLockAI_Setup_v1.6.0.exe` (cần PyInstaller + Inno Setup 6):
   ```powershell
   .\installer\build_setup.ps1
   ```

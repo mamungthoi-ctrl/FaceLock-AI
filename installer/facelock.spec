@@ -25,6 +25,30 @@ mp_hidden = (
     + ["onnxruntime", "onnxruntime.capi._pybind_state"]
 )
 
+# Native WinRT SMTC Media projections (include _table.pywinrt projection tables + modules!)
+winrt_pkgs = [
+    "winrt.windows.foundation",
+    "winrt.windows.foundation.collections",
+    "winrt.windows.media.control",
+    "winrt.windows.storage.streams",
+]
+winrt_datas = []
+for _wp in winrt_pkgs:
+    try:
+        winrt_datas += collect_data_files(_wp)
+    except Exception:
+        pass
+winrt_hidden = [
+    "winrt",
+    "winrt._winrt",
+    "winrt.runtime",
+    "winrt.runtime._internals",
+    "winrt.runtime.interop",
+    "winrt.system",
+    "winrt.system.hresult",
+    *winrt_pkgs,
+]
+
 # Explicitly exclude ONLY heavy unused third-party / Qt modules (never strip stdlib!)
 EXCLUDES = [
     "tkinter",
@@ -69,13 +93,14 @@ a_gui = Analysis(
     [str(Path(SPECPATH) / "entry_gui.py")],
     pathex=[str(SRC)],
     binaries=mp_bins,
-    datas=mp_datas,
+    datas=mp_datas + winrt_datas,
     hiddenimports=[
         "face_lock",
         "face_lock.main",
         "face_lock.paths",
         "face_lock.config",
         "face_lock.integrity",
+        "face_lock.island_services",
         "face_lock.camera",
         "face_lock.face_engine",
         "face_lock.model_manager",
@@ -94,6 +119,7 @@ a_gui = Analysis(
         "face_lock.ui.privacy_blur",
         "face_lock.ui.theme",
         *mp_hidden,
+        *winrt_hidden,
     ],
     hookspath=[],
     hooksconfig={},

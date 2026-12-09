@@ -74,7 +74,11 @@ def test_config_roundtrip_and_apple_faceid_defaults(tmp_path: Path) -> None:
     assert cfg.scan_timeout_sec == 10
     assert cfg.use_dynamic_island is True
     assert cfg.stealth_scan_island is True
-    assert cfg.island_auto_hide is True
+    assert cfg.island_auto_hide is False
+    assert cfg.show_island_when_idle is True
+    assert cfg.island_glass_preset == "liquid"
+    assert cfg.island_media_enabled is True
+    assert cfg.island_lyrics_enabled is True
     assert cfg.lock_on_boot is False
     assert cfg.lock_on_wake is False
     assert cfg.lock_on_display_wake is False
@@ -1234,3 +1238,227 @@ def test_worker_smart_assist_privacy_guard_and_preview_e2e(monkeypatch) -> None:
     finally:
         worker.request_stop()
         worker.wait(3000)
+
+
+def test_v160_island_services_lyrics_metadata_volume_and_telemetry() -> None:
+    from face_lock.island_services import (
+        CoreAudioVolumeController,
+        MediaSnapshot,
+        SystemTelemetryReader,
+        clean_track_metadata,
+        lookup_active_lyrics,
+        parse_lrc,
+    )
+
+    # 1) Metadata cleaning strips YouTube / Spotify suffixes cleanly
+    t1, a1 = clean_track_metadata("Nơi Này Có Anh (Official Music Video) [4K] - YouTube", "Sơn Tùng M-TP - Topic")
+    assert "Official" not in t1 and "YouTube" not in t1
+    assert "Nơi Này Có Anh" in t1
+    assert a1 == "Sơn Tùng M-TP"
+
+    t2, a2 = clean_track_metadata("Billie Eilish - BIRDS OF A FEATHER (Official Lyric Video)", "YouTube")
+    assert a2 == "Billie Eilish"
+    assert "BIRDS OF A FEATHER" in t2
+
+    # 2) LRC timestamp parsing & active 3-line lookup with timing offset
+    lrc = "[00:10.50] Line one\n[00:15.00] Line two\n[00:20.25] Line three\n"
+    parsed = parse_lrc(lrc)
+    assert len(parsed) == 3
+    prev_l, cur_l, next_l, prog = lookup_active_lyrics(parsed, 17.5, offset_sec=0.0)
+    assert prev_l == "Line one"
+    assert cur_l == "Line two"
+    assert next_l == "Line three"
+    assert 0.35 < prog < 0.65
+
+    # Positive offset shifts lyrics earlier
+    _, cur_off, _, _ = lookup_active_lyrics(parsed, 14.5, offset_sec=1.0)
+    assert cur_off == "Line two"
+
+    # 3) 165 FPS live position interpolation
+    snap = MediaSnapshot(
+        has_media=True,
+        is_playing=True,
+        title="Test",
+        duration_sec=200.0,
+        position_sec=30.0,
+        position_anchor_ts=time.monotonic() - 1.5,
+    )
+    interp = snap.interpolated_position()
+    assert 31.3 <= interp <= 32.0
+
+    # 4) System Telemetry & CoreAudio COM (read-only)
+    tel = SystemTelemetryReader().sample()
+    assert 0.0 <= tel.cpu_pct <= 100.0
+    assert 0.0 <= tel.ram_pct <= 100.0
+    assert tel.ram_total_gb > 0.0
+
+    vol_ctl = CoreAudioVolumeController()
+    lv, muted = vol_ctl.get_volume()
+    assert 0.0 <= lv <= 1.0
+    assert isinstance(muted, bool)
+
+
+def test_v160_crystal_liquid_glass_tokens_and_dominant_color() -> None:
+    import os
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from PySide6.QtWidgets import QApplication
+    from face_lock.ui.apple_tokens import (
+        draw_liquid_glass_surface,
+        draw_sf_symbol,
+        extract_dominant_color,
+        get_monitor_refresh_hz,
+        target_frame_interval_ms,
+    )
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    hz = get_monitor_refresh_hz()
+    assert 59.0 <= hz <= 500.0
+    assert 3 <= target_frame_interval_ms() <= 8
+
+    # Dominant color extraction picks rich vibrant accent from synthetic album cover
+    art = QImage(48, 48, QImage.Format.Format_RGBA8888)
+    art.fill(QColor(22, 130, 245))
+    dom = extract_dominant_color(art)
+    assert dom.blue() > 170
+
+    # Render all 4 glass presets + all SF symbols offscreen without errors
+    canvas = QImage(500, 220, QImage.Format.Format_ARGB32_Premultiplied)
+    canvas.fill(QColor(0, 0, 0, 0))
+    p = QPainter(canvas)
+    for preset in ("liquid", "crystal", "frosted", "smoked"):
+        draw_liquid_glass_surface(
+            p,
+            QRectF(20, 20, 460, 150),
+            26.0,
+            preset=preset,
+            opacity_pct=72,
+            ambient_color=dom,
+            show_glow=True,
+        )
+    for name in (
+        "play",
+        "pause",
+        "prev",
+        "next",
+        "volume",
+        "volume_mute",
+        "music",
+        "lyrics",
+        "timer",
+        "shelf",
+        "sysmon",
+        "shield",
+        "settings",
+        "headphones",
+        "close",
+    ):
+        draw_sf_symbol(p, name, 60.0, 60.0, 14.0, QColor("#FFFFFF"))
+    p.end()
+
+
+def test_v160_dynamic_island_all_pages_and_hmac_seal(tmp_path: Path) -> None:
+    import os
+    from PySide6.QtGui import QColor, QImage, QPixmap
+    from PySide6.QtWidgets import QApplication
+    from face_lock.island_services import MediaSnapshot, SystemTelemetry
+    from face_lock.ui.dynamic_island import DynamicIslandWindow, IslandState
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    cfg = FaceLockConfig()
+    cfg.set_pin("24680")
+    rng = np.random.default_rng(160)
+    cfg.set_owner_embeddings([normalize_embedding(rng.standard_normal(128)).tolist() for _ in range(3)], "Owner")
+
+    p = tmp_path / "facelock_config.json"
+    vdir = tmp_path / "vault"
+    key = b"G" * 32
+    save_config(cfg, p, seal_key=key, vault_dir=vdir)
+    loaded = load_config(p)
+    assert verify_config_integrity(loaded, key=key, vault_dir=vdir) == (True, "valid")
+
+    # Mutating all 17 Dynamic Island Studio UX settings preserves security HMAC seal!
+    loaded.island_glass_preset = "crystal"
+    loaded.island_glass_opacity = 64
+    loaded.island_ambient_glow = False
+    loaded.island_media_enabled = False
+    loaded.island_lyrics_enabled = False
+    loaded.island_lyrics_offset_ms = 300
+    loaded.island_web_filter_shorts = False
+    loaded.island_scroll_volume = False
+    loaded.island_show_clock = False
+    loaded.island_show_battery = False
+    loaded.island_show_privacy_dots = False
+    loaded.island_fullscreen_autohide = False
+    loaded.island_ghost_mode = True
+    loaded.island_magnetic_snap = False
+    loaded.island_edge_lip_autohide = True
+    loaded.island_hover_expand = False
+    loaded.island_pos_x = 120
+    assert verify_config_integrity(loaded, key=key, vault_dir=vdir) == (True, "valid")
+
+    # Exercise DynamicIslandWindow painting across all pages & states
+    cfg_ui = FaceLockConfig()
+    island = DynamicIslandWindow(cfg_ui)
+    try:
+        # Inject synthetic media + album art + lyrics + telemetry + shelf file
+        art = QImage(64, 64, QImage.Format.Format_RGBA8888)
+        art.fill(QColor(18, 168, 224))
+        island._art_pixmap = QPixmap.fromImage(art)
+        island._media = MediaSnapshot(
+            has_media=True,
+            is_playing=True,
+            title="Crystal Liquid Track",
+            artist="Dynamic Artist",
+            source_app="Spotify",
+            duration_sec=210.0,
+            position_sec=65.0,
+            position_anchor_ts=time.monotonic(),
+            ambient_color=QColor(18, 168, 224),
+        )
+        island._lyrics_lines = [(60.0, "Previous line"), (64.0, "Shining through crystal glass"), (70.0, "Next line")]
+        island._telemetry = SystemTelemetry(
+            cpu_pct=24.0,
+            ram_pct=48.0,
+            ram_used_gb=7.6,
+            ram_total_gb=16.0,
+            battery_pct=88,
+            has_battery=True,
+            cam_in_use=True,
+            mic_in_use=False,
+        )
+        sample_file = tmp_path / "demo_slide.pptx"
+        sample_file.write_bytes(b"demo")
+        island._shelf_files.append(sample_file)
+
+        # Render IDLE, VOLUME_HUD, VERIFIED, ALERT, SCANNING, and all 5 MENU pages cleanly
+        for st in (
+            IslandState.IDLE,
+            IslandState.VOLUME_HUD,
+            IslandState.VERIFIED,
+            IslandState.ALERT,
+            IslandState.SCANNING,
+        ):
+            island._set_state(st)
+            island._cur_w, island._cur_h, island._cur_r = island._tgt_w, island._tgt_h, island._tgt_r
+            island._cur_y, island._cur_alpha = island._tgt_y, 1.0
+            pm = island.grab()
+            assert not pm.isNull()
+
+        island._set_state(IslandState.MENU)
+        for page in ("media", "facelock", "timer", "shelf", "sysmon"):
+            island._page = page
+            island._show_lyrics_stage = page == "media"
+            island._recompute_dynamic_dims()
+            island._cur_w, island._cur_h, island._cur_r = island._tgt_w, island._tgt_h, island._tgt_r
+            island._cur_y, island._cur_alpha = island._tgt_y, 1.0
+            pm = island.grab()
+            assert not pm.isNull()
+    finally:
+        island.close()

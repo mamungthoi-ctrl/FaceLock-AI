@@ -44,11 +44,17 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if "--check" in args:
         from .model_manager import FACE_LANDMARKER_MODEL, SFACE_MODEL, YUNET_MODEL, model_path
+        from .island_services import CoreAudioVolumeController, SystemTelemetryReader
+        import winrt.windows.media.control as _wmc  # noqa: F401
+        import winrt.windows.storage.streams as _wss  # noqa: F401
 
         print("FaceLock AI OK")
         print("YuNet:", model_path(YUNET_MODEL).exists())
         print("SFace:", model_path(SFACE_MODEL).exists())
         print("FaceLandmarker:", model_path(FACE_LANDMARKER_MODEL).exists())
+        print("WinRT SMTC:", True)
+        print("CoreAudio:", CoreAudioVolumeController().get_volume()[0] >= 0.0)
+        print("Telemetry:", SystemTelemetryReader().sample(check_privacy_dots=False).ram_total_gb > 0.0)
         return 0
 
     enable_dpi_awareness()

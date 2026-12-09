@@ -12,8 +12,11 @@ Built strictly from Apple Human Interface Guidelines & WWDC25 Liquid Glass rules
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
 import math
+import os
 import time
 
 import cv2
@@ -185,14 +188,164 @@ def step_apple_spring(
     return cur, vel
 
 
-def target_frame_interval_ms() -> int:
-    """Match high-refresh monitors at >=165 FPS (~6ms PreciseTimer)."""
-    scr = QApplication.primaryScreen()
-    hz = float(scr.refreshRate()) if scr is not None else 165.0
-    if hz < 60.0 or hz > 360.0:
+_CACHED_REFRESH_HZ: float | None = None
+
+
+def get_monitor_refresh_hz() -> float:
+    """Detect exact physical monitor refresh rate via Win32 EnumDisplaySettingsW (e.g. 165/240/360Hz)."""
+    global _CACHED_REFRESH_HZ
+    if _CACHED_REFRESH_HZ is not None:
+        return _CACHED_REFRESH_HZ
+    hz = 0.0
+    try:
+        class _DEVMODEW(ctypes.Structure):
+            _fields_ = [
+                ("dmDeviceName", wintypes.WCHAR * 32),
+                ("dmSpecVersion", wintypes.WORD),
+                ("dmDriverVersion", wintypes.WORD),
+                ("dmSize", wintypes.WORD),
+                ("dmDriverExtra", wintypes.WORD),
+                ("dmFields", wintypes.DWORD),
+                ("dmPositionX", wintypes.LONG),
+                ("dmPositionY", wintypes.LONG),
+                ("dmDisplayOrientation", wintypes.DWORD),
+                ("dmDisplayFixedOutput", wintypes.DWORD),
+                ("dmColor", ctypes.c_short),
+                ("dmDuplex", ctypes.c_short),
+                ("dmYResolution", ctypes.c_short),
+                ("dmTTOption", ctypes.c_short),
+                ("dmCollate", ctypes.c_short),
+                ("dmFormName", wintypes.WCHAR * 32),
+                ("dmLogPixels", wintypes.WORD),
+                ("dmBitsPerPel", wintypes.DWORD),
+                ("dmPelsWidth", wintypes.DWORD),
+                ("dmPelsHeight", wintypes.DWORD),
+                ("dmDisplayFlags", wintypes.DWORD),
+                ("dmDisplayFrequency", wintypes.DWORD),
+            ]
+        dm = _DEVMODEW()
+        dm.dmSize = ctypes.sizeof(dm)
+        if ctypes.windll.user32.EnumDisplaySettingsW(None, -1, ctypes.byref(dm)):
+            hz = float(dm.dmDisplayFrequency)
+    except Exception:
+        hz = 0.0
+    if hz < 55.0 or hz > 540.0:
+        scr = QApplication.primaryScreen()
+        hz = float(scr.refreshRate()) if scr is not None else 165.0
+    if hz < 55.0 or hz > 540.0:
         hz = 165.0
-    target_hz = max(165.0, min(240.0, hz))
-    return max(4, int(round(1000.0 / target_hz)))
+    _CACHED_REFRESH_HZ = hz
+    return hz
+
+
+def target_frame_interval_ms() -> int:
+    """Match physical high-refresh monitors (165Hz -> 6ms, 240Hz -> 4ms PreciseTimer)."""
+    hz = get_monitor_refresh_hz()
+    target_hz = max(165.0, min(360.0, hz))
+    return max(3, int(round(1000.0 / target_hz)))
+
+
+def set_window_ghost_mode(hwnd: int, enabled: bool) -> bool:
+    """Hide window from OBS / Discord screen-share / screenshots via WDA_EXCLUDEFROMCAPTURE."""
+    if not hwnd:
+        return False
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
+        u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        affinity = 0x00000011 if enabled else 0x00000000  # WDA_EXCLUDEFROMCAPTURE : WDA_NONE
+        return bool(u32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), wintypes.DWORD(affinity)))
+    except Exception:
+        return False
+
+
+def is_foreground_fullscreen() -> bool:
+    """Ultra-fast (<0.2ms) check whether another app/game/video currently occupies fullscreen."""
+    try:
+        u32 = ctypes.windll.user32
+        fg = u32.GetForegroundWindow()
+        if not fg:
+            return False
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(wintypes.HWND(fg), ctypes.byref(pid))
+        if int(pid.value) == os.getpid():
+            return False
+
+        cls_buf = ctypes.create_unicode_buffer(64)
+        u32.GetClassNameW(wintypes.HWND(fg), cls_buf, 64)
+        if cls_buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow"):
+            return False
+
+        rect = wintypes.RECT()
+        if not u32.GetWindowRect(wintypes.HWND(fg), ctypes.byref(rect)):
+            return False
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        mon = u32.MonitorFromWindow(wintypes.HWND(fg), 2)  # MONITOR_DEFAULTTONEAREST
+        if not mon:
+            return False
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(mi)
+        if not u32.GetMonitorInfoW(wintypes.HMONITOR(mon), ctypes.byref(mi)):
+            return False
+
+        mr = mi.rcMonitor
+        # Must cover full monitor rect (including taskbar area) AND not be a normal maximized window
+        covers_all = (
+            rect.left <= mr.left + 2
+            and rect.top <= mr.top + 2
+            and rect.right >= mr.right - 2
+            and rect.bottom >= mr.bottom - 2
+        )
+        if not covers_all:
+            return False
+        style = int(u32.GetWindowLongW(wintypes.HWND(fg), -16))  # GWL_STYLE
+        has_caption = bool(style & 0x00C00000) and bool(style & 0x00040000)  # WS_CAPTION & WS_THICKFRAME
+        return not has_caption
+    except Exception:
+        return False
+
+
+def extract_dominant_color(qimg: QImage | None) -> QColor | None:
+    """Fast (<0.3ms) 12-hue saturation-weighted dominant color extraction for ambient glass glow."""
+    if qimg is None or qimg.isNull():
+        return None
+    try:
+        small = qimg.scaled(24, 24, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
+        rgba = small.convertToFormat(QImage.Format.Format_RGBA8888)
+        iw, ih = rgba.width(), rgba.height()
+        if iw < 2 or ih < 2:
+            return None
+        arr = np.frombuffer(rgba.constBits(), dtype=np.uint8).reshape((ih, iw, 4))[:, :, :3]
+        hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV).astype(np.float32)
+        h_ch = hsv[:, :, 0]  # 0..179
+        s_ch = hsv[:, :, 1] / 255.0
+        v_ch = hsv[:, :, 2] / 255.0
+
+        # Weight pixels by colorfulness & pleasant mid-to-bright luminance
+        weights = (s_ch ** 1.6) * np.clip(v_ch * 1.4, 0.15, 1.0)
+        bins = np.clip((h_ch / 15.0).astype(np.int32), 0, 11)
+        hist = np.bincount(bins.ravel(), weights=weights.ravel(), minlength=12)
+        best_bin = int(np.argmax(hist))
+        if float(hist[best_bin]) < 1.5:
+            # Monochrome artwork -> cool luminous sapphire-silver glow
+            return QColor("#64A8FF")
+        mask = (bins == best_bin) & (s_ch > 0.15)
+        if not np.any(mask):
+            return QColor("#64A8FF")
+        mean_h = float(np.mean(h_ch[mask])) * 2.0  # 0..360
+        mean_s = max(0.52, min(0.88, float(np.mean(s_ch[mask])) * 1.15))
+        mean_v = max(0.68, min(0.95, float(np.mean(v_ch[mask])) * 1.25))
+        return QColor.fromHsvF(mean_h / 360.0, mean_s, mean_v)
+    except Exception:
+        return None
 
 
 # ------------------------------------------------------------------
@@ -242,11 +395,16 @@ def continuous_squircle_path(rect: QRectF, radius: float) -> QPainterPath:
 # 6. Localized Live Desktop Refraction (ONLY inside the Island!)
 # ------------------------------------------------------------------
 def capture_localized_glass_backdrop(
-    screen, global_x: int, global_y: int, width: int, height: int
+    screen,
+    global_x: int,
+    global_y: int,
+    width: int,
+    height: int,
+    preset: str = "liquid",
 ) -> QPixmap | None:
     """Grab ONLY the small desktop region directly behind the Island for Liquid Glass refraction.
 
-    Never darkens or covers the rest of the desktop; executes in < 3 ms once when emerging.
+    Tuned for DynamicRust / Apple iOS 26 luminous translucent crystal glass (< 3 ms per capture).
     """
     if screen is None or width < 16 or height < 16:
         return None
@@ -263,13 +421,29 @@ def capture_localized_glass_backdrop(
             return None
         arr = np.frombuffer(qimg.constBits(), dtype=np.uint8).reshape((ih, iw, 4))
         rgb = arr[:, :, :3]
-        # Downscale 3x -> optical Gaussian blur -> subtle vibrancy saturation boost
-        sw, sh = max(24, iw // 3), max(24, ih // 3)
+        sw, sh = max(28, iw // 3), max(24, ih // 3)
         small = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
-        blurred = cv2.GaussianBlur(small, (0, 0), sigmaX=10.5, sigmaY=10.5)
+        sigma = {
+            "crystal": 8.0,
+            "liquid": 11.5,
+            "frosted": 16.5,
+            "smoked": 12.0,
+        }.get(preset, 11.5)
+        blurred = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma, sigmaY=sigma)
         hsv = cv2.cvtColor(blurred, cv2.COLOR_RGB2HSV).astype(np.float32)
-        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.24, 0, 255)  # Apple vibrancy lift
-        hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 0.92, 0, 255)
+        if preset == "crystal":
+            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.32, 0, 255)
+            hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 1.06 + 10.0, 0, 255)
+        elif preset == "frosted":
+            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.15, 0, 255)
+            hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 1.02 + 18.0, 0, 255)
+        elif preset == "smoked":
+            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.18, 0, 255)
+            hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 0.80, 0, 255)
+        else:
+            # "liquid": authentic luminous Apple iOS 26 / DynamicRust translucent bloom!
+            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.30, 0, 255)
+            hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 1.04 + 8.0, 0, 255)
         vibrant = np.ascontiguousarray(cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB))
         out_img = QImage(vibrant.data, sw, sh, sw * 3, QImage.Format.Format_RGB888).copy()
         return QPixmap.fromImage(out_img)
@@ -278,7 +452,7 @@ def capture_localized_glass_backdrop(
 
 
 # ------------------------------------------------------------------
-# 7. WWDC25 Liquid Glass Surface Renderer (Pure Floating Elegance)
+# 7. DynamicRust / iOS 26 Crystal Liquid Glass Renderer (4 Presets!)
 # ------------------------------------------------------------------
 def draw_liquid_glass_surface(
     p: QPainter,
@@ -289,24 +463,39 @@ def draw_liquid_glass_surface(
     accent_tint: QColor | None = None,
     hover_pos: QPointF | None = None,
     hover_strength: float = 0.0,
+    preset: str = "liquid",
+    opacity_pct: int = 72,
+    ambient_color: QColor | None = None,
+    show_glow: bool = True,
 ) -> QPainterPath:
-    """Render an authentic macOS 26 Tahoe / iOS 26 Liquid Glass floating surface.
+    """Render DynamicRust / iOS 26 luminous Crystal Liquid Glass with adaptive ambient bloom.
 
-    Returns the inner clip path so callers can paint crisp content strictly inside.
+    Presets:
+      - `liquid`  : Luminous translucent crystal glass (shows vivid desktop bokeh + album aura!)
+      - `crystal` : Ultra-clear airy glass with bright specular edge & high refraction
+      - `frosted` : Soft satin high-diffusion milky frosted glass
+      - `smoked`  : Deep obsidian smoked glass for dark minimalists
     """
     shape_path = continuous_squircle_path(ir, rad)
+    op_scale = max(0.35, min(1.0, float(opacity_pct) / 72.0))
 
-    # Layer 1: Subtle Two-Tier Apple Shadow (contact + soft ambient elevation, zero banding!)
+    # Layer 1: Ultra-Soft Ambient Floating Shadow + Optional Colored Album-Art Outer Glow
     p.save()
     p.setPen(Qt.PenStyle.NoPen)
-    # 1a) Tight contact shadow
-    p.setBrush(QColor(0, 0, 0, 28))
+    glow_src = accent_tint or (ambient_color if show_glow else None)
+    if glow_src is not None and show_glow:
+        for g_step in (3, 2, 1):
+            pad = g_step * 4.5
+            ga = int((18 if accent_tint is not None else 12) * (1.0 - (g_step - 1) * 0.30))
+            p.setBrush(QColor(glow_src.red(), glow_src.green(), glow_src.blue(), ga))
+            p.drawPath(continuous_squircle_path(ir.adjusted(-pad, -pad * 0.4, pad, pad * 1.15), rad + pad * 0.5))
+
+    p.setBrush(QColor(0, 0, 0, 30))
     p.drawPath(continuous_squircle_path(ir.adjusted(-1.0, 0.5, 1.0, 2.5), rad + 1.0))
-    # 1b) Ultra-soft feathered elevation shadow (8 gentle passes)
     for step in range(8, 0, -1):
         frac = step / 8.0
-        pad_x = 10.5 * frac
-        pad_b = 14.0 * frac
+        pad_x = 11.0 * frac
+        pad_b = 15.0 * frac
         pad_t = 2.0 * frac
         alpha = int(255 * 0.145 * ((1.0 - frac * 0.86) ** 2.2))
         if alpha <= 0:
@@ -320,81 +509,117 @@ def draw_liquid_glass_surface(
         )
     p.restore()
 
-    # Layer 2: Clipped Liquid Glass Material Body (Localized Refraction + Obsidian Vibrancy)
+    # Layer 2: Clipped Liquid Glass Material Body (Live Blurred Refraction + Translucent Crystal Veil)
     p.save()
     p.setClipPath(shape_path)
 
     if backdrop is not None and not backdrop.isNull():
         cw, ch = canvas_size
         p.drawPixmap(QRectF(0.0, 0.0, float(cw), float(ch)), backdrop, QRectF(backdrop.rect()))
+        # Preset-tuned translucent veil (keeps desktop bloom luminous & legible!)
+        if preset == "crystal":
+            a_top, a_mid, a_bot = int(52 * op_scale), int(68 * op_scale), int(86 * op_scale)
+            c_top, c_mid, c_bot = (55, 72, 102), (24, 34, 52), (14, 20, 34)
+        elif preset == "frosted":
+            a_top, a_mid, a_bot = int(112 * op_scale), int(126 * op_scale), int(142 * op_scale)
+            c_top, c_mid, c_bot = (62, 72, 92), (34, 40, 54), (20, 24, 34)
+        elif preset == "smoked":
+            a_top, a_mid, a_bot = int(182 * op_scale), int(202 * op_scale), int(218 * op_scale)
+            c_top, c_mid, c_bot = (26, 28, 36), (14, 15, 20), (8, 9, 13)
+        else:
+            # "liquid" — DynamicRust signature luminous translucent glass!
+            a_top, a_mid, a_bot = int(84 * op_scale), int(102 * op_scale), int(124 * op_scale)
+            c_top, c_mid, c_bot = (46, 62, 92), (22, 30, 48), (12, 17, 29)
+
         tint = QLinearGradient(ir.left(), ir.top(), ir.left(), ir.bottom())
-        tint.setColorAt(0.0, AppleColors.GLASS_TINT_TOP)
-        tint.setColorAt(0.38, AppleColors.GLASS_TINT_MID)
-        tint.setColorAt(1.0, AppleColors.GLASS_TINT_BOTTOM)
+        tint.setColorAt(0.0, QColor(c_top[0], c_top[1], c_top[2], min(245, a_top)))
+        tint.setColorAt(0.45, QColor(c_mid[0], c_mid[1], c_mid[2], min(248, a_mid)))
+        tint.setColorAt(1.0, QColor(c_bot[0], c_bot[1], c_bot[2], min(250, a_bot)))
         p.fillRect(ir, tint)
     else:
-        body = QLinearGradient(ir.left(), ir.top(), ir.left(), ir.bottom())
-        body.setColorAt(0.0, AppleColors.GLASS_FALLBACK_TOP)
-        body.setColorAt(0.38, AppleColors.GLASS_FALLBACK_MID)
-        body.setColorAt(1.0, AppleColors.GLASS_FALLBACK_BOTTOM)
+        # Crisp luminous fallback when offscreen / no live backdrop
+        body = QLinearGradient(ir.left(), ir.top(), ir.right(), ir.bottom())
+        if preset == "smoked":
+            body.setColorAt(0.0, QColor(28, 30, 38, 240))
+            body.setColorAt(1.0, QColor(10, 11, 16, 248))
+        elif preset == "crystal":
+            body.setColorAt(0.0, QColor(42, 62, 96, 205))
+            body.setColorAt(0.5, QColor(24, 36, 58, 215))
+            body.setColorAt(1.0, QColor(14, 22, 38, 225))
+        elif preset == "frosted":
+            body.setColorAt(0.0, QColor(52, 60, 78, 224))
+            body.setColorAt(1.0, QColor(22, 26, 36, 236))
+        else:
+            body.setColorAt(0.0, QColor(36, 52, 82, 222))
+            body.setColorAt(0.5, QColor(20, 28, 46, 232))
+            body.setColorAt(1.0, QColor(12, 16, 28, 238))
         p.fillRect(ir, body)
 
-    # Optional subtle semantic state tint ONLY for Verified (green) / Alert (red)
+    # Ambient Album-Art / Semantic Glow inside the Liquid Glass capsule!
+    if ambient_color is not None and show_glow:
+        am_r = max(ir.width(), ir.height()) * 0.68
+        am_g = QRadialGradient(QPointF(ir.left() + ir.width() * 0.22, ir.center().y()), am_r)
+        am_g.setColorAt(0.0, QColor(ambient_color.red(), ambient_color.green(), ambient_color.blue(), 64))
+        am_g.setColorAt(0.55, QColor(ambient_color.red(), ambient_color.green(), ambient_color.blue(), 22))
+        am_g.setColorAt(1.0, QColor(ambient_color.red(), ambient_color.green(), ambient_color.blue(), 0))
+        p.fillRect(ir, am_g)
+
     if accent_tint is not None:
         ag = QRadialGradient(
             QPointF(ir.center().x(), ir.top() + ir.height() * 0.25),
             max(ir.width(), ir.height()) * 0.72,
         )
-        ag.setColorAt(0.0, QColor(accent_tint.red(), accent_tint.green(), accent_tint.blue(), 46))
+        ag.setColorAt(0.0, QColor(accent_tint.red(), accent_tint.green(), accent_tint.blue(), 58))
         ag.setColorAt(1.0, QColor(accent_tint.red(), accent_tint.green(), accent_tint.blue(), 0))
         p.fillRect(ir, ag)
 
-    # Layer 3: Optical Top & Bottom Lensing Sheen (Refractive Glass Depth)
-    top_h = min(28.0, ir.height() * 0.40)
+    # Layer 3: Optical Top & Bottom Refractive Crystal Lensing Sheen
+    top_h = min(38.0, ir.height() * 0.44)
+    sheen_top_a = 44 if preset in ("liquid", "crystal") else (36 if preset == "frosted" else 22)
     top_sheen = QLinearGradient(ir.left(), ir.top(), ir.left(), ir.top() + top_h)
-    top_sheen.setColorAt(0.0, AppleColors.LENSING_TOP)
-    top_sheen.setColorAt(0.55, QColor(255, 255, 255, 6))
+    top_sheen.setColorAt(0.0, QColor(255, 255, 255, sheen_top_a))
+    top_sheen.setColorAt(0.45, QColor(255, 255, 255, int(sheen_top_a * 0.24)))
     top_sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
     p.fillRect(QRectF(ir.left(), ir.top(), ir.width(), top_h), top_sheen)
 
-    bot_h = min(14.0, ir.height() * 0.22)
+    bot_h = min(18.0, ir.height() * 0.24)
     bot_sheen = QLinearGradient(ir.left(), ir.bottom() - bot_h, ir.left(), ir.bottom())
     bot_sheen.setColorAt(0.0, QColor(255, 255, 255, 0))
-    bot_sheen.setColorAt(1.0, AppleColors.LENSING_BOTTOM)
+    bot_sheen.setColorAt(1.0, QColor(255, 255, 255, 24 if preset != "smoked" else 14))
     p.fillRect(QRectF(ir.left(), ir.bottom() - bot_h, ir.width(), bot_h), bot_sheen)
 
-    # Interactive Lensing Highlight (.glassEffect(.regular.interactive()) hover shimmer!)
+    # Interactive Cursor Lensing Shimmer (.glassEffect(.regular.interactive()))
     if hover_pos is not None and hover_strength > 0.01:
-        r_glow = max(62.0, min(ir.width(), ir.height()) * 0.65)
+        r_glow = max(68.0, min(ir.width(), ir.height()) * 0.72)
         hg = QRadialGradient(hover_pos, r_glow)
-        hg.setColorAt(0.0, QColor(255, 255, 255, int(34 * hover_strength)))
-        hg.setColorAt(0.5, QColor(255, 255, 255, int(10 * hover_strength)))
+        hg.setColorAt(0.0, QColor(255, 255, 255, int(42 * hover_strength)))
+        hg.setColorAt(0.5, QColor(255, 255, 255, int(14 * hover_strength)))
         hg.setColorAt(1.0, QColor(255, 255, 255, 0))
         p.fillRect(ir, hg)
 
     p.restore()
 
-    # Layer 4: Razor-Sharp Directional Specular Glass Rim (1.15px — ZERO neon RGB!)
+    # Layer 4: Razor-Sharp Directional Specular Crystal Glass Rim (1.25px!)
     p.save()
     rim = QLinearGradient(ir.left(), ir.top(), ir.right(), ir.bottom())
+    rim_boost = 1.25 if preset in ("liquid", "crystal") else 1.0
     if accent_tint is not None:
-        rim.setColorAt(0.0, QColor(255, 255, 255, 118))
-        rim.setColorAt(
-            0.35,
-            QColor(accent_tint.red(), accent_tint.green(), accent_tint.blue(), 125),
-        )
-        rim.setColorAt(0.75, QColor(255, 255, 255, 28))
-        rim.setColorAt(
-            1.0,
-            QColor(accent_tint.red(), accent_tint.green(), accent_tint.blue(), 95),
-        )
+        rim.setColorAt(0.0, QColor(255, 255, 255, 165))
+        rim.setColorAt(0.35, QColor(accent_tint.red(), accent_tint.green(), accent_tint.blue(), 155))
+        rim.setColorAt(0.75, QColor(255, 255, 255, 55))
+        rim.setColorAt(1.0, QColor(accent_tint.red(), accent_tint.green(), accent_tint.blue(), 125))
+    elif ambient_color is not None and show_glow:
+        rim.setColorAt(0.00, QColor(255, 255, 255, min(255, int(148 * rim_boost))))
+        rim.setColorAt(0.32, QColor(ambient_color.red(), ambient_color.green(), ambient_color.blue(), 110))
+        rim.setColorAt(0.68, QColor(255, 255, 255, 52))
+        rim.setColorAt(1.00, QColor(255, 255, 255, min(255, int(102 * rim_boost))))
     else:
-        rim.setColorAt(0.00, AppleColors.SPECULAR_BRIGHT)
-        rim.setColorAt(0.30, AppleColors.SPECULAR_SOFT)
-        rim.setColorAt(0.72, QColor(255, 255, 255, 18))
-        rim.setColorAt(1.00, AppleColors.SPECULAR_BOUNCE)
+        rim.setColorAt(0.00, QColor(255, 255, 255, min(255, int(146 * rim_boost))))
+        rim.setColorAt(0.30, QColor(255, 255, 255, 52))
+        rim.setColorAt(0.72, QColor(255, 255, 255, 36))
+        rim.setColorAt(1.00, QColor(255, 255, 255, min(255, int(94 * rim_boost))))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(rim, 1.15))
+    p.setPen(QPen(rim, 1.25))
     p.drawPath(shape_path)
     p.restore()
 
@@ -531,6 +756,141 @@ def draw_sf_alert_badge(p: QPainter, cx: float, cy: float, radius: float) -> Non
     p.setBrush(QColor("#FFFFFF"))
     dot_r = max(1.1, radius * 0.12)
     p.drawEllipse(QPointF(cx, cy + radius * 0.36), dot_r, dot_r)
+    p.restore()
+
+
+def draw_sf_symbol(
+    p: QPainter,
+    name: str,
+    cx: float,
+    cy: float,
+    size: float,
+    col: QColor,
+) -> None:
+    """Pure vector SF-Symbol-grade icons for Dynamic Island controls (zero blurry emojis!)."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    r = size * 0.5
+    lw = max(1.35, size * 0.115)
+    pen = QPen(col, lw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if name == "play":
+        path = QPainterPath()
+        path.moveTo(cx - r * 0.42, cy - r * 0.64)
+        path.lineTo(cx + r * 0.68, cy)
+        path.lineTo(cx - r * 0.42, cy + r * 0.64)
+        path.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawPath(path)
+    elif name == "pause":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        bw = r * 0.34
+        bh = r * 1.24
+        p.drawRoundedRect(QRectF(cx - r * 0.50, cy - bh * 0.5, bw, bh), 1.4, 1.4)
+        p.drawRoundedRect(QRectF(cx + r * 0.16, cy - bh * 0.5, bw, bh), 1.4, 1.4)
+    elif name == "prev":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(cx - r * 0.68, cy - r * 0.54, r * 0.22, r * 1.08), 1.0, 1.0)
+        path = QPainterPath()
+        path.moveTo(cx + r * 0.64, cy - r * 0.56)
+        path.lineTo(cx - r * 0.32, cy)
+        path.lineTo(cx + r * 0.64, cy + r * 0.56)
+        path.closeSubpath()
+        p.drawPath(path)
+    elif name == "next":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(cx + r * 0.46, cy - r * 0.54, r * 0.22, r * 1.08), 1.0, 1.0)
+        path = QPainterPath()
+        path.moveTo(cx - r * 0.64, cy - r * 0.56)
+        path.lineTo(cx + r * 0.32, cy)
+        path.lineTo(cx - r * 0.64, cy + r * 0.56)
+        path.closeSubpath()
+        p.drawPath(path)
+    elif name in ("volume", "volume_mute"):
+        # Speaker cone
+        sp = QPainterPath()
+        sp.moveTo(cx - r * 0.72, cy - r * 0.26)
+        sp.lineTo(cx - r * 0.34, cy - r * 0.26)
+        sp.lineTo(cx + r * 0.08, cy - r * 0.62)
+        sp.lineTo(cx + r * 0.08, cy + r * 0.62)
+        sp.lineTo(cx - r * 0.34, cy + r * 0.26)
+        sp.lineTo(cx - r * 0.72, cy + r * 0.26)
+        sp.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawPath(sp)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if name == "volume_mute":
+            p.drawLine(QPointF(cx + r * 0.30, cy - r * 0.28), QPointF(cx + r * 0.78, cy + r * 0.28))
+            p.drawLine(QPointF(cx + r * 0.78, cy - r * 0.28), QPointF(cx + r * 0.30, cy + r * 0.28))
+        else:
+            p.drawArc(QRectF(cx + r * 0.05, cy - r * 0.38, r * 0.52, r * 0.76), -45 * 16, 90 * 16)
+            p.drawArc(QRectF(cx + r * 0.16, cy - r * 0.62, r * 0.72, r * 1.24), -45 * 16, 90 * 16)
+    elif name == "music":
+        p.drawLine(QPointF(cx - r * 0.22, cy + r * 0.42), QPointF(cx - r * 0.22, cy - r * 0.52))
+        p.drawLine(QPointF(cx + r * 0.48, cy + r * 0.28), QPointF(cx + r * 0.48, cy - r * 0.66))
+        p.drawLine(QPointF(cx - r * 0.22, cy - r * 0.52), QPointF(cx + r * 0.48, cy - r * 0.66))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(QPointF(cx - r * 0.42, cy + r * 0.46), r * 0.24, r * 0.18)
+        p.drawEllipse(QPointF(cx + r * 0.28, cy + r * 0.32), r * 0.24, r * 0.18)
+    elif name == "lyrics":
+        # Stylized speech/lyrics lines
+        p.drawLine(QPointF(cx - r * 0.64, cy - r * 0.42), QPointF(cx + r * 0.64, cy - r * 0.42))
+        p.drawLine(QPointF(cx - r * 0.64, cy), QPointF(cx + r * 0.42, cy))
+        p.drawLine(QPointF(cx - r * 0.64, cy + r * 0.42), QPointF(cx + r * 0.18, cy + r * 0.42))
+    elif name == "timer":
+        p.drawEllipse(QPointF(cx, cy + r * 0.08), r * 0.64, r * 0.64)
+        p.drawLine(QPointF(cx - r * 0.24, cy - r * 0.74), QPointF(cx + r * 0.24, cy - r * 0.74))
+        p.drawLine(QPointF(cx, cy + r * 0.08), QPointF(cx, cy - r * 0.28))
+        p.drawLine(QPointF(cx, cy + r * 0.08), QPointF(cx + r * 0.30, cy + r * 0.20))
+    elif name == "shelf":
+        p.drawRoundedRect(QRectF(cx - r * 0.66, cy - r * 0.50, r * 1.32, r * 1.06), 2.5, 2.5)
+        p.drawLine(QPointF(cx - r * 0.66, cy + r * 0.05), QPointF(cx - r * 0.22, cy + r * 0.05))
+        p.drawLine(QPointF(cx + r * 0.22, cy + r * 0.05), QPointF(cx + r * 0.66, cy + r * 0.05))
+        p.drawArc(QRectF(cx - r * 0.22, cy - r * 0.14, r * 0.44, r * 0.38), 180 * 16, 180 * 16)
+    elif name == "sysmon":
+        # Mini waveform / CPU pulse
+        path = QPainterPath()
+        path.moveTo(cx - r * 0.72, cy + r * 0.12)
+        path.lineTo(cx - r * 0.34, cy + r * 0.12)
+        path.lineTo(cx - r * 0.12, cy - r * 0.56)
+        path.lineTo(cx + r * 0.18, cy + r * 0.52)
+        path.lineTo(cx + r * 0.38, cy + r * 0.05)
+        path.lineTo(cx + r * 0.72, cy + r * 0.05)
+        p.drawPath(path)
+    elif name == "shield":
+        sh = QPainterPath()
+        sh.moveTo(cx, cy - r * 0.74)
+        sh.lineTo(cx + r * 0.62, cy - r * 0.46)
+        sh.cubicTo(cx + r * 0.62, cy + r * 0.22, cx + r * 0.30, cy + r * 0.58, cx, cy + r * 0.76)
+        sh.cubicTo(cx - r * 0.30, cy + r * 0.58, cx - r * 0.62, cy + r * 0.22, cx - r * 0.62, cy - r * 0.46)
+        sh.closeSubpath()
+        p.drawPath(sh)
+    elif name == "settings":
+        p.drawEllipse(QPointF(cx, cy), r * 0.32, r * 0.32)
+        for deg in range(0, 360, 45):
+            ang = math.radians(deg)
+            p.drawLine(
+                QPointF(cx + math.cos(ang) * r * 0.46, cy + math.sin(ang) * r * 0.46),
+                QPointF(cx + math.cos(ang) * r * 0.72, cy + math.sin(ang) * r * 0.72),
+            )
+    elif name == "headphones":
+        p.drawArc(QRectF(cx - r * 0.64, cy - r * 0.62, r * 1.28, r * 1.18), 0, 180 * 16)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(cx - r * 0.74, cy + r * 0.02, r * 0.30, r * 0.58), 2.0, 2.0)
+        p.drawRoundedRect(QRectF(cx + r * 0.44, cy + r * 0.02, r * 0.30, r * 0.58), 2.0, 2.0)
+    elif name == "close":
+        p.drawLine(QPointF(cx - r * 0.48, cy - r * 0.48), QPointF(cx + r * 0.48, cy + r * 0.48))
+        p.drawLine(QPointF(cx + r * 0.48, cy - r * 0.48), QPointF(cx - r * 0.48, cy + r * 0.48))
     p.restore()
 
 
